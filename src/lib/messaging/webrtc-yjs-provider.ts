@@ -45,21 +45,21 @@ export class WebRTCYjsProvider {
     // Force sync with all already connected peers
     setTimeout(() => {
       this.syncAll();
-      console.log('[YjsProvider] Initial sync triggered for existing peers');
+      console.debug('[YjsProvider] Initial sync triggered for existing peers');
     }, 100);
   }
 
   private setupListeners(): void {
     // Listen for peer connections to initiate sync
     this.webrtcClient.on('peerConnected', (clientId, username) => {
-      console.log(`[YjsProvider] Peer connected: ${username}, initiating sync`);
+      console.debug(`[YjsProvider] Peer connected: ${username}, initiating sync`);
       // Add a small delay to ensure data channel is fully open
       setTimeout(() => {
         this.syncPeer(clientId);
         // Force a second sync attempt after a short delay to ensure reliability
         setTimeout(() => {
           if (!this.synced.has(clientId)) {
-            console.log(`[YjsProvider] Retrying sync with peer ${username}`);
+            console.debug(`[YjsProvider] Retrying sync with peer ${username}`);
             this.syncPeer(clientId);
           }
         }, 500);
@@ -68,7 +68,7 @@ export class WebRTCYjsProvider {
 
     // Listen for peer disconnections
     this.webrtcClient.on('peerDisconnected', (clientId, username) => {
-      console.log(`[YjsProvider] Peer disconnected: ${username}`);
+      console.debug(`[YjsProvider] Peer disconnected: ${username}`);
       this.synced.delete(clientId);
     });
 
@@ -148,7 +148,7 @@ export class WebRTCYjsProvider {
           const update = this.arrayToUint8Array(message.update);
           Y.applyUpdate(this.doc, update, this);
           this.synced.add(fromClientId);
-          console.log(`[YjsProvider] Synced with peer ${fromClientId}`);
+          console.debug(`[YjsProvider] Synced with peer ${fromClientId}`);
         }
         break;
 
@@ -177,7 +177,7 @@ export class WebRTCYjsProvider {
     };
 
     const sentCount = this.webrtcClient.sendMessage(message);
-    console.log(`[YjsProvider] Broadcast update to ${sentCount} peers`);
+    console.debug(`[YjsProvider] Broadcast update to ${sentCount} peers`);
   }
 
   /**
@@ -226,6 +226,6 @@ export class WebRTCYjsProvider {
     this.synced.clear();
 
     // Note: We don't disconnect the WebRTC client here as it might be used elsewhere
-    console.log('[YjsProvider] Provider destroyed');
+    console.debug('[YjsProvider] Provider destroyed');
   }
 }

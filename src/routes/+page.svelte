@@ -19,7 +19,7 @@ let animationId: number;
 // Interaction state
 let isDragging = false;
 let previousMousePosition = { x: 0, y: 0 };
-let selectedObject: THREE.Object3D | null = null;
+let selectedObject: THREE.Object3D | null = $state<THREE.Object3D | null>(null);
 let raycaster: THREE.Raycaster;
 let mouse: THREE.Vector2;
 
@@ -39,21 +39,21 @@ onMount(() => {
 
   // Set up WebRTC event handlers
   webrtcClient.on("connected", (clientId, room) => {
-    console.log(`Connected as ${clientId} in room ${room}`);
+    console.debug(`Connected as ${clientId} in room ${room}`);
   });
 
   webrtcClient.on("clientJoined", (client) => {
-    console.log("Client joined:", client);
+    console.debug("Client joined:", client);
     updatePeersList();
   });
 
   webrtcClient.on("peerConnected", (clientId, username) => {
-    console.log(`Peer ${username} connected`);
+    console.debug(`Peer ${username} connected`);
     updatePeersList();
   });
 
   webrtcClient.on("peerDisconnected", (clientId, username) => {
-    console.log(`Peer ${username} disconnected`);
+    console.debug(`Peer ${username} disconnected`);
     updatePeersList();
   });
 
@@ -65,13 +65,12 @@ onMount(() => {
   mouse = new THREE.Vector2();
 
   // Connect to server
-  webrtcClient.connect().then(() => {
+  webrtcClient.connect("wss://socket.mlpotentials.com").then(() => {
     // Initialize Yjs provider after WebRTC is connected
     yjsProvider = new WebRTCYjsProvider(ydoc, webrtcClient);
 
     // Initialize synced scene
     syncedScene = new SyncedScene(scene, webrtcClient, ydoc);
-
     // Create initial cube
     syncedScene.createObject({
       type: "cube",
@@ -274,10 +273,12 @@ function syncAll() {
   <h1>WebRTC + Yjs + Three.js Collaborative Scene</h1>
 
   <div class="scene-info">
-    <p>Objects in scene: {objectCount}</p>
-    {#if selectedObject}
-      <p>Selected: {(selectedObject as any).syncType || "unknown"}</p>
-    {/if}
+    <p>
+      Objects in scene: {objectCount}
+      {#if selectedObject}
+        Selected: {(selectedObject as any).syncType || "unknown"}
+      {/if}
+    </p>
   </div>
 
   <div class="scene-container">

@@ -82,14 +82,14 @@ class WebRTCClient {
   }
 
   // Connection management
-  async connect(serverUrl: string = 'wss://socket.mlpotentials.com'): Promise<void> {
+  async connect(serverUrl: string): Promise<void> {
     return new Promise((resolve, reject) => {
       const wsUrl = `${serverUrl}/webrtc?username=${encodeURIComponent(this.username)}&room=${encodeURIComponent(this.room)}`;
       this.ws = new WebSocket(wsUrl);
 
       this.ws.onopen = () => {
         this.isConnected = true;
-        console.log(`Connected to WebRTC server as ${this.username} in room ${this.room}`);
+        console.debug(`Connected to WebRTC server as ${this.username} in room ${this.room}`);
         resolve();
       };
 
@@ -100,7 +100,7 @@ class WebRTCClient {
       this.ws.onclose = () => {
         this.isConnected = false;
         this.emit('disconnected');
-        console.log('Disconnected from server');
+        console.debug('Disconnected from server');
         this.cleanup();
       };
 
@@ -176,7 +176,7 @@ class WebRTCClient {
         break;
 
       default:
-        console.log(`Unknown server message type: ${data.type}`);
+        console.debug(`Unknown server message type: ${data.type}`);
     }
   }
 
@@ -209,12 +209,12 @@ class WebRTCClient {
           },
           targetClientId: clientId
         });
-        console.log(event.candidate.candidate);
+        console.debug(event.candidate.candidate);
       }
     };
 
     connection.onconnectionstatechange = () => {
-      console.log(`Peer connection with ${username} state: ${connection.connectionState}`);
+      console.debug(`Peer connection with ${username} state: ${connection.connectionState}`);
       if (connection.connectionState === 'connected') {
         peer.connected = true;
         this.emit('peerConnected', clientId, username);
@@ -253,12 +253,12 @@ class WebRTCClient {
 
   private setupDataChannel(channel: RTCDataChannel, peer: PeerConnection): void {
     channel.onopen = () => {
-      console.log(`Data channel opened with ${peer.username}`);
+      console.debug(`Data channel opened with ${peer.username}`);
       peer.dataChannel = channel;
     };
 
     channel.onclose = () => {
-      console.log(`Data channel closed with ${peer.username}`);
+      console.debug(`Data channel closed with ${peer.username}`);
     };
 
     channel.onerror = (error) => {
@@ -290,7 +290,7 @@ class WebRTCClient {
   // WebRTC signaling handlers
   private async handleIceCandidate(data: any): Promise<void> {
     const peer = this.peers.get(data.fromClientId);
-    console.log("HERE", data.candidate.candidate);
+    console.debug(data.candidate.candidate);
     if (peer) {
       try {
         await peer.connection.addIceCandidate(new RTCIceCandidate(data.candidate));
@@ -369,7 +369,7 @@ class WebRTCClient {
       }
     });
 
-    console.log(`Sent message to ${sentCount} peers`);
+    console.debug(`Sent message to ${sentCount} peers`);
     return sentCount;
   }
 
@@ -388,7 +388,7 @@ class WebRTCClient {
       };
 
       peer.dataChannel.send(JSON.stringify(message));
-      console.log(`Sent message to peer ${peer.username}`);
+      console.debug(`Sent message to peer ${peer.username}`);
       return true;
     }
     return false;
@@ -439,21 +439,21 @@ const client = new WebRTCClient('Alice', 'test-room');
 
 // Set up event handlers
 client.on('connected', (clientId, room) => {
-  console.log(`Connected as ${clientId} in room ${room}`);
+  console.debug(`Connected as ${clientId} in room ${room}`);
 });
 
 client.on('peerConnected', (clientId, username) => {
-  console.log(`Peer ${username} connected`);
+  console.debug(`Peer ${username} connected`);
 });
 
 client.on('messageReceived', (data, fromClientId, fromUsername) => {
-  console.log(`Received message from ${fromUsername}:`, data);
+  console.debug(`Received message from ${fromUsername}:`, data);
   
   // Handle the message
   if (data.type === 'ping') {
     client.sendMessageToPeer(fromClientId, { type: 'pong', timestamp: Date.now() });
   } else if (data.type === 'broadcast') {
-    console.log(`Broadcast from ${fromUsername}: ${data.message}`);
+    console.debug(`Broadcast from ${fromUsername}: ${data.message}`);
   }
 });
 
@@ -472,5 +472,5 @@ client.sendMessage({ type: 'broadcast', message: 'Hello everyone!' });
 client.sendMessageToPeer('peer-id', { type: 'direct', message: 'Hello!' });
 
 // Get status
-console.log(client.getStatus());
+console.debug(client.getStatus());
 */

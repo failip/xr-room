@@ -1,0 +1,7 @@
+// place files you want to import through the `$lib` alias in this folder.
+
+export { WebRTCClient } from './messaging/webrtc-client';
+export { WebRTCYjsProvider } from './messaging/webrtc-yjs-provider';
+export { SyncedScene } from './scene/synced-scene';
+export type { WebRTCClientEvents, PeerConnection, Message } from './messaging/webrtc-client';
+export type { SyncedObjectData, SyncedObjectOptions } from './scene/synced-scene';

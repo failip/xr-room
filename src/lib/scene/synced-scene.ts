@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import * as Y from 'yjs';
 import type { WebRTCClient } from '../messaging/webrtc-client';
+import { enableXRInteractions } from './interactions';
 
 /**
  * Represents a synced object in the scene
@@ -58,6 +59,7 @@ export class SyncedScene {
 
   private realtimeMessageHandler: ((message: any, from: string, username: string) => void) | null = null;
   private yjsObserver: (() => void) | null = null;
+  private onHighlightCallback?: (object: THREE.Object3D | null) => void;
 
   constructor(scene: THREE.Scene, webrtcClient: WebRTCClient, ydoc: Y.Doc) {
     this.scene = scene;
@@ -66,6 +68,13 @@ export class SyncedScene {
     this.ymap = ydoc.getMap('sceneObjects');
 
     this.setupListeners();
+  }
+
+  /**
+   * Set a callback for object highlighting during interactions
+   */
+  setHighlightCallback(callback: (object: THREE.Object3D | null) => void): void {
+    this.onHighlightCallback = callback;
   }
 
   /**
@@ -138,6 +147,9 @@ export class SyncedScene {
 
     // Add to scene
     this.scene.add(mesh);
+
+    // Enable XR interactions automatically
+    enableXRInteractions(mesh, this, this.onHighlightCallback);
 
     // Sync to all peers (transactional)
     this.syncAll();
@@ -272,6 +284,9 @@ export class SyncedScene {
         this.objects.set(id, object);
         this.objectData.set(id, data);
         this.scene.add(object);
+
+        // Enable XR interactions for synced objects
+        enableXRInteractions(object, this, this.onHighlightCallback);
       } else {
         // Update existing object
         object.position.set(data.position.x, data.position.y, data.position.z);

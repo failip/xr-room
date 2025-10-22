@@ -1,27 +1,36 @@
 <script lang="ts">
-import { WebRTCClient, WebRTCYjsProvider, SyncedScene } from "$lib";
+import {
+  WebRTCClient,
+  WebRTCYjsProvider,
+  SyncedScene,
+  UserTracking,
+  setupXRInteractions,
+} from "$lib";
 import { onMount, onDestroy } from "svelte";
 import * as Y from "yjs";
 import * as THREE from "three";
+import { createXRStore } from "@pmndrs/xr";
+import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
+import { DragControls } from "three/examples/jsm/controls/DragControls.js";
 
 let webrtcClient: WebRTCClient;
 let yjsProvider: WebRTCYjsProvider;
 let ydoc: Y.Doc;
 let syncedScene: SyncedScene;
+let userTracking: UserTracking | null = $state(null);
+let xrStore: ReturnType<typeof createXRStore>;
 
 // Three.js variables
 let canvas: HTMLCanvasElement;
 let scene: THREE.Scene;
 let camera: THREE.PerspectiveCamera;
 let renderer: THREE.WebGLRenderer;
-let animationId: number;
+let orbitControls: OrbitControls;
+let dragControls: DragControls;
 
 // Interaction state
-let isDragging = false;
-let previousMousePosition = { x: 0, y: 0 };
 let selectedObject: THREE.Object3D | null = $state<THREE.Object3D | null>(null);
-let raycaster: THREE.Raycaster;
-let mouse: THREE.Vector2;
+let prevTime: number | undefined;
 
 let client = crypto.randomUUID();
 let syncedPeers = $state<string[]>([]);
@@ -29,6 +38,11 @@ let connectedPeers = $state<
   Array<{ id: string; username: string; connected: boolean }>
 >([]);
 let objectCount = $state(0);
+let isXRSupported = $state(false);
+let isInXR = $state(false);
+let trackedUserCount = $state(1);
+let isSpectating = $state(false);
+let spectatedUserId = $state<string | null>(null);
 
 onMount(() => {
   // Initialize Yjs document
@@ -60,10 +74,6 @@ onMount(() => {
   // Initialize Three.js scene first
   initThreeScene();
 
-  // Initialize raycaster for mouse picking
-  raycaster = new THREE.Raycaster();
-  mouse = new THREE.Vector2();
-
   // Connect to server
   webrtcClient.connect("wss://socket.mlpotentials.com").then(() => {
     // Initialize Yjs provider after WebRTC is connected
@@ -71,23 +81,62 @@ onMount(() => {
 
     // Initialize synced scene
     syncedScene = new SyncedScene(scene, webrtcClient, ydoc);
-    // Create initial cube
-    syncedScene.createObject({
+
+    // Set up highlight callback for XR interactions
+    syncedScene.setHighlightCallback(highlightObject);
+
+    // Initialize user tracking
+    userTracking = new UserTracking(scene, webrtcClient, client);
+
+    // Set up spectate mode callback
+    userTracking.onSpectateChange((userId) => {
+      isSpectating = userId !== null;
+      spectatedUserId = userId;
+
+      // Disable orbit controls when spectating
+      if (orbitControls) {
+        orbitControls.enabled = !isSpectating;
+      }
+    });
+
+    // Set up XR event listeners for synced objects
+    setupXRInteractions(syncedScene.getObjects(), syncedScene, highlightObject);
+
+    // Create initial cube at eye level and in front of user
+    const initialCube = syncedScene.createObject({
       type: "cube",
-      position: new THREE.Vector3(0, 0, 0),
+      position: new THREE.Vector3(0, 1.5, -2),
       color: 0x4ecdc4,
     });
+
+    // Initialize DragControls after objects are created
+    initDragControls();
 
     updateObjectCount();
   });
 
-  animate();
+  startAnimationLoop();
 });
 
 onDestroy(() => {
-  if (animationId) {
-    cancelAnimationFrame(animationId);
+  if (renderer) {
+    renderer.setAnimationLoop(null);
   }
+
+  // Dispose controls first to prevent errors when cleaning up objects
+  if (dragControls) {
+    dragControls.dispose();
+    dragControls = null as any;
+  }
+  if (orbitControls) {
+    orbitControls.dispose();
+  }
+
+  // Clean up user tracking
+  if (userTracking) {
+    userTracking.destroy();
+  }
+
   if (renderer) {
     renderer.dispose();
   }
@@ -111,15 +160,26 @@ function initThreeScene() {
   camera = new THREE.PerspectiveCamera(
     75,
     canvas.clientWidth / canvas.clientHeight,
-    0.1,
+    0.01,
     1000,
   );
-  camera.position.z = 5;
+  camera.position.set(0, 1.6, 5); // Position at typical eye height
 
   // Create renderer
-  renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
+  renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: true });
   renderer.setSize(canvas.clientWidth, canvas.clientHeight);
   renderer.setPixelRatio(window.devicePixelRatio);
+  renderer.xr.enabled = true;
+
+  // Initialize XR Store
+  xrStore = createXRStore(canvas, scene, () => camera, renderer.xr);
+
+  // Check XR support
+  if (navigator.xr) {
+    navigator.xr.isSessionSupported("immersive-vr").then((supported) => {
+      isXRSupported = supported;
+    });
+  }
 
   // Add lights
   const ambientLight = new THREE.AmbientLight(0xffffff, 0.5);
@@ -129,9 +189,19 @@ function initThreeScene() {
   directionalLight.position.set(5, 5, 5);
   scene.add(directionalLight);
 
-  // Add grid helper
+  // Add grid helper at floor level
   const gridHelper = new THREE.GridHelper(10, 10, 0x444444, 0x222222);
+  gridHelper.position.y = 0; // Floor level
   scene.add(gridHelper);
+
+  // Initialize OrbitControls for camera movement
+  orbitControls = new OrbitControls(camera, renderer.domElement);
+  orbitControls.enableDamping = true;
+  orbitControls.dampingFactor = 0.05;
+  orbitControls.screenSpacePanning = false;
+  orbitControls.minDistance = 1;
+  orbitControls.maxDistance = 50;
+  orbitControls.maxPolarAngle = Math.PI / 2;
 
   // Handle window resize
   window.addEventListener("resize", onWindowResize);
@@ -144,9 +214,41 @@ function onWindowResize() {
 }
 
 function animate() {
-  animationId = requestAnimationFrame(animate);
+  // Use renderer's animation loop for XR support
+  const time = performance.now();
+  const delta = prevTime == null ? 0 : time - prevTime;
+  prevTime = time;
+
+  // Update XR store (handles controllers, hand tracking, etc.)
+  if (xrStore) {
+    xrStore.update(renderer.xr.getFrame(), delta);
+  }
+
+  // Update XR tracking spheres if in XR mode
+  if (isInXR && renderer.xr.isPresenting) {
+    updateXRTracking();
+  } else {
+    // Handle spectate mode
+    if (userTracking && userTracking.isSpectating()) {
+      const transform = userTracking.getSpectatedUserTransform();
+      if (transform) {
+        camera.position.copy(transform.position);
+        camera.quaternion.copy(transform.rotation);
+      }
+    } else {
+      // Update OrbitControls when not spectating
+      if (orbitControls) {
+        orbitControls.update();
+      }
+    }
+  }
 
   renderer.render(scene, camera);
+}
+
+function startAnimationLoop() {
+  // Use setAnimationLoop for XR compatibility
+  renderer.setAnimationLoop(animate);
 }
 
 function updatePeersList() {
@@ -174,89 +276,45 @@ function highlightObject(object: THREE.Object3D | null) {
   }
 }
 
-function onMouseDown(event: MouseEvent) {
-  // Calculate mouse position in normalized device coordinates (-1 to +1)
-  const rect = canvas.getBoundingClientRect();
-  mouse.x = ((event.clientX - rect.left) / rect.width) * 2 - 1;
-  mouse.y = -((event.clientY - rect.top) / rect.height) * 2 + 1;
-
-  // Update the picking ray with the camera and mouse position
-  raycaster.setFromCamera(mouse, camera);
-
-  // Calculate objects intersecting the picking ray
-  const objects = syncedScene.getObjects();
-  const intersects = raycaster.intersectObjects(objects);
-
-  if (intersects.length > 0) {
-    // Select the first intersected object
-    selectedObject = intersects[0].object;
-    highlightObject(selectedObject);
-
-    isDragging = true;
-    previousMousePosition = {
-      x: event.clientX,
-      y: event.clientY,
-    };
-  }
-}
-
-function onMouseMove(event: MouseEvent) {
-  if (!isDragging || !selectedObject) return;
-
-  const deltaX = event.clientX - previousMousePosition.x;
-  const deltaY = event.clientY - previousMousePosition.y;
-
-  const newX = selectedObject.position.x + deltaX * 0.01;
-  const newY = selectedObject.position.y - deltaY * 0.01;
-
-  // Update position and send realtime update
-  selectedObject.position.set(newX, newY, selectedObject.position.z);
-  syncedScene.sendRealtimeUpdate(selectedObject);
-
-  previousMousePosition = {
-    x: event.clientX,
-    y: event.clientY,
-  };
-}
-
-function onMouseUp() {
-  if (isDragging && selectedObject) {
-    // Send final transactional update for persistence
-    syncedScene.sendTransactionalUpdate(selectedObject);
-  }
-  isDragging = false;
-  highlightObject(null);
-  selectedObject = null;
-}
-
 function addCube() {
-  syncedScene.createObject({
+  const cube = syncedScene.createObject({
     type: "cube",
     position: new THREE.Vector3(
-      Math.random() * 4 - 2,
-      Math.random() * 4 - 2,
-      0,
+      Math.random() * 2 - 1,
+      Math.random() * 2 + 0.5, // Between 0.5 and 2.5 meters height
+      Math.random() * 2 - 3, // Between -1 and -4 meters in front
     ),
     color: Math.floor(Math.random() * 0xffffff),
   });
+  updateDragControls();
   updateObjectCount();
 }
 
 function addSphere() {
-  syncedScene.createObject({
+  const sphere = syncedScene.createObject({
     type: "sphere",
     position: new THREE.Vector3(
-      Math.random() * 4 - 2,
-      Math.random() * 4 - 2,
-      0,
+      Math.random() * 2 - 1,
+      Math.random() * 2 + 0.5, // Between 0.5 and 2.5 meters height
+      Math.random() * 2 - 3, // Between -1 and -4 meters in front
     ),
     color: Math.floor(Math.random() * 0xffffff),
   });
+  updateDragControls();
   updateObjectCount();
 }
 
 function clearScene() {
+  // Dispose drag controls before clearing scene to prevent null reference errors
+  if (dragControls) {
+    dragControls.dispose();
+    dragControls = null as any;
+  }
+
   syncedScene.clear();
+
+  // Reinitialize drag controls with empty array
+  initDragControls();
   updateObjectCount();
 }
 
@@ -265,9 +323,240 @@ function syncAll() {
     yjsProvider.syncAll();
   }
 }
-</script>
 
-<svelte:window onmousemove={onMouseMove} onmouseup={onMouseUp} />
+function enterAR() {
+  if (xrStore) {
+    // Disable drag controls when entering XR
+    if (dragControls) {
+      dragControls.enabled = false;
+    }
+
+    xrStore
+      .enterAR()
+      .then(() => {
+        isInXR = true;
+      })
+      .catch((error) => {
+        console.error("Failed to enter AR:", error);
+        // Re-enable drag controls if XR fails
+        if (dragControls) {
+          dragControls.enabled = true;
+        }
+      });
+  }
+}
+
+function enterVR() {
+  if (xrStore) {
+    // Disable drag controls when entering VR
+    if (dragControls) {
+      dragControls.enabled = false;
+    }
+
+    xrStore
+      .enterVR()
+      .then(() => {
+        isInXR = true;
+      })
+      .catch((error) => {
+        console.error("Failed to enter VR:", error);
+        // Re-enable drag controls if XR fails
+        if (dragControls) {
+          dragControls.enabled = true;
+        }
+      });
+  }
+}
+
+/**
+ * Initialize DragControls for non-XR object dragging
+ */
+function initDragControls() {
+  // Get all draggable objects from synced scene
+  const draggableObjects = syncedScene.getObjects();
+
+  // Dispose existing drag controls
+  if (dragControls) {
+    dragControls.dispose();
+  }
+
+  // Only create DragControls if there are objects to drag
+  if (draggableObjects.length === 0) {
+    dragControls = null as any;
+    return;
+  }
+
+  dragControls = new DragControls(
+    draggableObjects,
+    camera,
+    renderer.domElement,
+  );
+
+  // Disable OrbitControls when dragging
+  dragControls.addEventListener("dragstart", (event) => {
+    orbitControls.enabled = false;
+    highlightObject(event.object);
+  });
+
+  dragControls.addEventListener("drag", (event) => {
+    // Send realtime updates while dragging
+    syncedScene.sendRealtimeUpdate(event.object);
+  });
+
+  dragControls.addEventListener("dragend", (event) => {
+    orbitControls.enabled = true;
+    // Send final transactional update
+    syncedScene.sendTransactionalUpdate(event.object);
+    highlightObject(null);
+  });
+
+  // Handle hover effects
+  dragControls.addEventListener("hoveron", (event) => {
+    renderer.domElement.style.cursor = "grab";
+  });
+
+  dragControls.addEventListener("hoveroff", (event) => {
+    renderer.domElement.style.cursor = "default";
+  });
+}
+
+/**
+ * Update DragControls with current draggable objects
+ */
+function updateDragControls() {
+  // Get all draggable objects from synced scene
+  const draggableObjects = syncedScene.getObjects();
+
+  // Dispose existing drag controls
+  if (dragControls) {
+    dragControls.dispose();
+  }
+
+  // Only create DragControls if there are objects to drag
+  if (draggableObjects.length === 0) {
+    dragControls = null as any;
+    return;
+  }
+
+  dragControls = new DragControls(
+    draggableObjects,
+    camera,
+    renderer.domElement,
+  );
+
+  // Re-attach event listeners
+  dragControls.addEventListener("dragstart", (event) => {
+    orbitControls.enabled = false;
+    highlightObject(event.object);
+  });
+
+  dragControls.addEventListener("drag", (event) => {
+    syncedScene.sendRealtimeUpdate(event.object);
+  });
+
+  dragControls.addEventListener("dragend", (event) => {
+    orbitControls.enabled = true;
+    syncedScene.sendTransactionalUpdate(event.object);
+    highlightObject(null);
+  });
+
+  dragControls.addEventListener("hoveron", (event) => {
+    renderer.domElement.style.cursor = "grab";
+  });
+
+  dragControls.addEventListener("hoveroff", (event) => {
+    renderer.domElement.style.cursor = "default";
+  });
+}
+
+/**
+ * Update XR tracking and send positions to other users
+ */
+function updateXRTracking() {
+  const session = renderer.xr.getSession();
+  if (!session) return;
+
+  // Get the XR reference space
+  const referenceSpace = renderer.xr.getReferenceSpace();
+  if (!referenceSpace) return;
+
+  // Get the current frame
+  const frame = renderer.xr.getFrame();
+  if (!frame) return;
+
+  try {
+    let headset: {
+      position: THREE.Vector3;
+      rotation: THREE.Quaternion;
+    } | null = null;
+    let leftHand: {
+      position: THREE.Vector3;
+      rotation: THREE.Quaternion;
+    } | null = null;
+    let rightHand: {
+      position: THREE.Vector3;
+      rotation: THREE.Quaternion;
+    } | null = null;
+
+    // Get viewer pose (headset position and rotation)
+    const pose = frame.getViewerPose(referenceSpace);
+    if (pose) {
+      const transform = pose.transform;
+      const position = new THREE.Vector3(
+        transform.position.x,
+        transform.position.y,
+        transform.position.z,
+      );
+      const rotation = new THREE.Quaternion(
+        transform.orientation.x,
+        transform.orientation.y,
+        transform.orientation.z,
+        transform.orientation.w,
+      );
+      headset = { position, rotation };
+    }
+
+    // Get controller/hand positions and rotations
+    if (session.inputSources) {
+      for (const inputSource of session.inputSources) {
+        if (inputSource.gripSpace) {
+          const gripPose = frame.getPose(inputSource.gripSpace, referenceSpace);
+          if (gripPose) {
+            const transform = gripPose.transform;
+            const position = new THREE.Vector3(
+              transform.position.x,
+              transform.position.y,
+              transform.position.z,
+            );
+            const rotation = new THREE.Quaternion(
+              transform.orientation.x,
+              transform.orientation.y,
+              transform.orientation.z,
+              transform.orientation.w,
+            );
+
+            // Determine which hand/controller this is
+            if (inputSource.handedness === "left") {
+              leftHand = { position, rotation };
+            } else if (inputSource.handedness === "right") {
+              rightHand = { position, rotation };
+            }
+          }
+        }
+      }
+    }
+
+    // Update user tracking with all positions and rotations
+    if (userTracking) {
+      userTracking.updateAll(headset, leftHand, rightHand);
+      trackedUserCount = userTracking.getUserCount();
+      console.log(trackedUserCount);
+    }
+  } catch (error) {
+    // Silently catch errors - XR APIs can throw when not ready
+  }
+}
+</script>
 
 <main>
   <h1>WebRTC + Yjs + Three.js Collaborative Scene</h1>
@@ -276,17 +565,48 @@ function syncAll() {
     <p>
       Objects in scene: {objectCount}
       {#if selectedObject}
-        Selected: {(selectedObject as any).syncType || "unknown"}
+        | Selected: {(selectedObject as any).syncType || "unknown"}
+      {/if}
+      {#if trackedUserCount > 0}
+        | Tracked users: {trackedUserCount}
+      {/if}
+      {#if isSpectating && spectatedUserId}
+        | 👁️ Spectating user
       {/if}
     </p>
   </div>
 
+  {#if trackedUserCount > 0}
+    <div class="users-list">
+      <h3>Connected Users ({trackedUserCount})</h3>
+      <div class="user-items">
+        {#each userTracking?.getUsers() || [] as user (user.clientId)}
+          <div
+            class="user-item"
+            class:spectating={spectatedUserId === user.clientId}
+          >
+            <span class="user-name">{user.username}</span>
+            <button
+              class="spectate-btn"
+              onclick={() => userTracking?.toggleSpectate(user.clientId)}
+            >
+              {spectatedUserId === user.clientId
+                ? "Stop Spectating"
+                : "Spectate"}
+            </button>
+          </div>
+        {/each}
+      </div>
+    </div>
+  {/if}
+
   <div class="scene-container">
-    <canvas bind:this={canvas} onmousedown={onMouseDown}></canvas>
+    <canvas bind:this={canvas}></canvas>
     <div class="instructions">
-      <p>🖱️ Click and drag to move objects in real-time</p>
+      <p>🖱️ Drag objects to move them in real-time</p>
+      <p>🔄 Right-click + drag to rotate camera</p>
+      <p>� Scroll to zoom in/out</p>
       <p>Objects sync instantly with all connected peers!</p>
-      <p>🔴 Red objects are currently selected</p>
     </div>
   </div>
 
@@ -295,6 +615,10 @@ function syncAll() {
     <button onclick={addSphere}>Add Sphere</button>
     <button onclick={clearScene} class="danger">Clear Scene</button>
     <button onclick={syncAll}>Force Sync All</button>
+    {#if isXRSupported && !isInXR}
+      <button onclick={enterAR} class="xr-button">Enter AR</button>
+      <button onclick={enterVR} class="xr-button">Enter VR</button>
+    {/if}
   </div>
 </main>
 
@@ -356,6 +680,81 @@ h2 {
 .scene-info p {
   margin: 0.25rem 0;
   font-size: 0.9rem;
+}
+
+.users-list {
+  background: #1a1a2e;
+  color: #fff;
+  padding: 1rem;
+  border-radius: 8px;
+  margin: 1rem 0;
+  border: 1px solid #4ecdc4;
+}
+
+.users-list h3 {
+  margin: 0 0 1rem 0;
+  font-size: 1.1rem;
+  color: #4ecdc4;
+}
+
+.user-items {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
+.user-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0.75rem;
+  background: rgba(78, 205, 196, 0.1);
+  border-radius: 4px;
+  border: 1px solid rgba(78, 205, 196, 0.3);
+  transition: all 0.2s;
+}
+
+.user-item:hover {
+  background: rgba(78, 205, 196, 0.15);
+  border-color: rgba(78, 205, 196, 0.5);
+}
+
+.user-item.spectating {
+  background: rgba(78, 205, 196, 0.3);
+  border-color: #4ecdc4;
+  box-shadow: 0 0 10px rgba(78, 205, 196, 0.3);
+}
+
+.user-name {
+  font-weight: 500;
+  color: #fff;
+}
+
+.spectate-btn {
+  padding: 0.4rem 0.8rem;
+  background: #9b59b6;
+  color: white;
+  border: none;
+  border-radius: 4px;
+  font-size: 0.85rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.2s;
+}
+
+.spectate-btn:hover {
+  background: #8e44ad;
+  transform: translateY(-1px);
+  box-shadow: 0 2px 4px rgba(155, 89, 182, 0.3);
+}
+
+.user-item.spectating .spectate-btn {
+  background: #e74c3c;
+}
+
+.user-item.spectating .spectate-btn:hover {
+  background: #c0392b;
+  box-shadow: 0 2px 4px rgba(231, 76, 60, 0.3);
 }
 
 .scene-container {
@@ -491,5 +890,14 @@ button.danger {
 button.danger:hover {
   background: #c82333;
   box-shadow: 0 4px 8px rgba(220, 53, 69, 0.3);
+}
+
+button.xr-button {
+  background: #9b59b6;
+}
+
+button.xr-button:hover {
+  background: #8e44ad;
+  box-shadow: 0 4px 8px rgba(155, 89, 182, 0.3);
 }
 </style>

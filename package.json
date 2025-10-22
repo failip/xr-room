@@ -21,6 +21,12 @@
 		"vite": "^7.1.7"
 	},
 	"dependencies": {
+		"@pmndrs/handle": "^6.6.27",
+		"@pmndrs/pointer-events": "^6.6.27",
+		"@pmndrs/uikit": "^1.0.54",
+		"@pmndrs/uikit-horizon": "^1.0.54",
+		"@pmndrs/uikit-lucide": "^1.0.54",
+		"@pmndrs/xr": "^6.6.27",
 		"@types/three": "^0.180.0",
 		"three": "^0.180.0",
 		"yjs": "^13.6.27"

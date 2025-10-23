@@ -745,8 +745,8 @@ packages:
   ts-proto-descriptors@2.0.0:
     resolution: {integrity: sha512-wHcTH3xIv11jxgkX5OyCSFfw27agpInAd6yh89hKG6zqIXnjW9SYqSER2CVQxdPj4czeOhGagNvZBEbJPy7qkw==}
 
-  ts-proto@2.8.0:
-    resolution: {integrity: sha512-OtHoiTNYdmtKlkfQZpEVt6wX8wxU2bmHbVNvIopInng0QmzyHapSzLTXKkDToyqJWVNjD18lopERyO64tCBTZQ==}
+  ts-proto@2.8.1:
+    resolution: {integrity: sha512-suKxr/MaDwCZhWPykXGIanxqFUE79zwN5SUKMCmVzyf32ZZeKSt2aut9kcx9DmXFocf2v1Jpr2ITWIQH4Xz+Bw==}
     hasBin: true
 
   tslib@2.6.2:
@@ -966,7 +966,7 @@ snapshots:
     dependencies:
       iwer: 2.1.1
       three: 0.165.0
-      ts-proto: 2.8.0
+      ts-proto: 2.8.1
 
   '@jridgewell/gen-mapping@0.3.13':
     dependencies:
@@ -1461,7 +1461,7 @@ snapshots:
     dependencies:
       '@bufbuild/protobuf': 2.10.0
 
-  ts-proto@2.8.0:
+  ts-proto@2.8.1:
     dependencies:
       '@bufbuild/protobuf': 2.10.0
       case-anything: 2.1.13

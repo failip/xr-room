@@ -4,6 +4,7 @@ import {
   WebRTCYjsProvider,
   SyncedScene,
   UserTracking,
+  XRSharedSpace,
   setupXRInteractions,
 } from "$lib";
 import { onMount, onDestroy } from "svelte";
@@ -18,6 +19,7 @@ let yjsProvider: WebRTCYjsProvider;
 let ydoc: Y.Doc;
 let syncedScene: SyncedScene;
 let userTracking: UserTracking | null = $state(null);
+let xrSharedSpace: XRSharedSpace | null = $state(null);
 let xrStore: ReturnType<typeof createXRStore>;
 
 // Three.js variables
@@ -33,14 +35,10 @@ let selectedObject: THREE.Object3D | null = $state<THREE.Object3D | null>(null);
 let prevTime: number | undefined;
 
 let client = crypto.randomUUID();
-let syncedPeers = $state<string[]>([]);
-let connectedPeers = $state<
-  Array<{ id: string; username: string; connected: boolean }>
->([]);
 let objectCount = $state(0);
 let isXRSupported = $state(false);
 let isInXR = $state(false);
-let trackedUserCount = $state(1);
+let trackedUserCount = $state(0);
 let isSpectating = $state(false);
 let spectatedUserId = $state<string | null>(null);
 
@@ -102,6 +100,9 @@ onMount(() => {
     // Set up XR event listeners for synced objects
     setupXRInteractions(syncedScene.getObjects(), syncedScene, highlightObject);
 
+    // Initialize XR Shared Space manager
+    xrSharedSpace = new XRSharedSpace(ydoc);
+
     // Create initial cube at eye level and in front of user
     const initialCube = syncedScene.createObject({
       type: "cube",
@@ -130,6 +131,11 @@ onDestroy(() => {
   }
   if (orbitControls) {
     orbitControls.dispose();
+  }
+
+  // Clean up shared space references
+  if (xrSharedSpace) {
+    xrSharedSpace.destroy();
   }
 
   // Clean up user tracking
@@ -172,11 +178,21 @@ function initThreeScene() {
   renderer.xr.enabled = true;
 
   // Initialize XR Store
-  xrStore = createXRStore(canvas, scene, () => camera, renderer.xr);
+  xrStore = createXRStore(canvas, scene, () => camera, renderer.xr, {
+    customSessionInit: {
+      requiredFeatures: [
+        "local-floor",
+        "hand-tracking",
+        "plane-detection",
+        "hit-test",
+      ],
+      optionalFeatures: ["unbounded", "shared"],
+    },
+  });
 
   // Check XR support
   if (navigator.xr) {
-    navigator.xr.isSessionSupported("immersive-vr").then((supported) => {
+    navigator.xr.isSessionSupported("immersive-ar").then((supported) => {
       isXRSupported = supported;
     });
   }
@@ -191,7 +207,7 @@ function initThreeScene() {
 
   // Add grid helper at floor level
   const gridHelper = new THREE.GridHelper(10, 10, 0x444444, 0x222222);
-  gridHelper.position.y = 0; // Floor level
+  gridHelper.position.y = 0;
   scene.add(gridHelper);
 
   // Initialize OrbitControls for camera movement
@@ -251,9 +267,7 @@ function startAnimationLoop() {
   renderer.setAnimationLoop(animate);
 }
 
-function updatePeersList() {
-  connectedPeers = webrtcClient.getConnectedPeers();
-}
+function updatePeersList() {}
 
 function updateObjectCount() {
   if (syncedScene) {
@@ -335,6 +349,12 @@ function enterAR() {
       .enterAR()
       .then(() => {
         isInXR = true;
+        // Request shared space after entering AR
+        const session = renderer.xr.getSession();
+        if (session && xrSharedSpace) {
+          xrSharedSpace.requestSharedSpace(session, renderer);
+          session.addEventListener("end", onXRSessionEnded);
+        }
       })
       .catch((error) => {
         console.error("Failed to enter AR:", error);
@@ -357,6 +377,12 @@ function enterVR() {
       .enterVR()
       .then(() => {
         isInXR = true;
+        // Request shared space after entering VR
+        const session = renderer.xr.getSession();
+        if (session && xrSharedSpace) {
+          xrSharedSpace.requestSharedSpace(session, renderer);
+          session.addEventListener("end", onXRSessionEnded);
+        }
       })
       .catch((error) => {
         console.error("Failed to enter VR:", error);
@@ -365,6 +391,23 @@ function enterVR() {
           dragControls.enabled = true;
         }
       });
+  }
+}
+
+/**
+ * Handle XR session end - cleanup shared space references
+ */
+function onXRSessionEnded() {
+  console.log("XR session ended - cleaning up shared space");
+  isInXR = false;
+
+  if (xrSharedSpace) {
+    xrSharedSpace.destroy();
+  }
+
+  // Re-enable drag controls
+  if (dragControls) {
+    dragControls.enabled = true;
   }
 }
 
@@ -476,8 +519,9 @@ function updateXRTracking() {
   const session = renderer.xr.getSession();
   if (!session) return;
 
-  // Get the XR reference space
-  const referenceSpace = renderer.xr.getReferenceSpace();
+  // Get the XR reference space (prefer shared space if available)
+  const referenceSpace =
+    xrSharedSpace?.getSharedSpace() || renderer.xr.getReferenceSpace();
   if (!referenceSpace) return;
 
   // Get the current frame
@@ -499,21 +543,45 @@ function updateXRTracking() {
     } | null = null;
 
     // Get viewer pose (headset position and rotation)
-    const pose = frame.getViewerPose(referenceSpace);
-    if (pose) {
-      const transform = pose.transform;
-      const position = new THREE.Vector3(
-        transform.position.x,
-        transform.position.y,
-        transform.position.z,
-      );
-      const rotation = new THREE.Quaternion(
-        transform.orientation.x,
-        transform.orientation.y,
-        transform.orientation.z,
-        transform.orientation.w,
-      );
-      headset = { position, rotation };
+    // If we have both viewer space and shared space, get transform between them
+    const viewerSpace = xrSharedSpace?.getViewerSpace();
+    const sharedSpace = xrSharedSpace?.getSharedSpace();
+
+    if (viewerSpace && sharedSpace) {
+      const viewerPose = frame.getPose(viewerSpace, sharedSpace);
+      if (viewerPose) {
+        const transform = viewerPose.transform;
+        const position = new THREE.Vector3(
+          transform.position.x,
+          transform.position.y,
+          transform.position.z,
+        );
+        const rotation = new THREE.Quaternion(
+          transform.orientation.x,
+          transform.orientation.y,
+          transform.orientation.z,
+          transform.orientation.w,
+        );
+        headset = { position, rotation };
+      }
+    } else {
+      // Fallback to regular viewer pose
+      const pose = frame.getViewerPose(referenceSpace);
+      if (pose) {
+        const transform = pose.transform;
+        const position = new THREE.Vector3(
+          transform.position.x,
+          transform.position.y,
+          transform.position.z,
+        );
+        const rotation = new THREE.Quaternion(
+          transform.orientation.x,
+          transform.orientation.y,
+          transform.orientation.z,
+          transform.orientation.w,
+        );
+        headset = { position, rotation };
+      }
     }
 
     // Get controller/hand positions and rotations
@@ -550,7 +618,6 @@ function updateXRTracking() {
     if (userTracking) {
       userTracking.updateAll(headset, leftHand, rightHand);
       trackedUserCount = userTracking.getUserCount();
-      console.log(trackedUserCount);
     }
   } catch (error) {
     // Silently catch errors - XR APIs can throw when not ready
@@ -572,6 +639,9 @@ function updateXRTracking() {
       {/if}
       {#if isSpectating && spectatedUserId}
         | 👁️ Spectating user
+      {/if}
+      {#if xrSharedSpace?.getUUID()}
+        | 🌐 Shared Space: {xrSharedSpace.getUUID().substring(0, 8)}...
       {/if}
     </p>
   </div>
@@ -638,34 +708,6 @@ h1 {
   border-bottom: 2px solid #4ecdc4;
   padding-bottom: 0.5rem;
   margin-bottom: 1.5rem;
-}
-
-h2 {
-  color: #555;
-  font-size: 1.2rem;
-  margin-top: 1rem;
-  margin-bottom: 0.5rem;
-}
-
-.info {
-  background: #1a1a2e;
-  color: #fff;
-  padding: 1rem;
-  border-radius: 8px;
-  margin: 1rem 0;
-  border: 1px solid #4ecdc4;
-}
-
-.info p {
-  margin: 0.5rem 0;
-}
-
-.info code {
-  background: #0f0f1e;
-  padding: 0.2rem 0.4rem;
-  border-radius: 3px;
-  font-size: 0.9rem;
-  color: #4ecdc4;
 }
 
 .scene-info {
@@ -787,71 +829,6 @@ canvas {
 .instructions p {
   margin: 0.25rem 0;
   font-size: 0.9rem;
-}
-
-.object-list {
-  background: #f8f9fa;
-  padding: 1rem;
-  border-radius: 8px;
-  margin: 1rem 0;
-}
-
-.object-list ul {
-  list-style: none;
-  padding: 0;
-  margin: 0.5rem 0 0 0;
-}
-
-.object-list li {
-  padding: 0.75rem;
-  margin: 0.25rem 0;
-  background: white;
-  border-radius: 4px;
-  display: flex;
-  align-items: center;
-  gap: 0.75rem;
-  border: 2px solid transparent;
-}
-
-.object-list li.selected {
-  border-color: #4ecdc4;
-  background: #f0f9ff;
-}
-
-.object-type {
-  font-weight: 600;
-  color: #4ecdc4;
-  text-transform: capitalize;
-  min-width: 60px;
-}
-
-.object-id {
-  font-family: monospace;
-  font-size: 0.85rem;
-  color: #666;
-  flex: 1;
-}
-
-.object-pos {
-  font-family: monospace;
-  font-size: 0.8rem;
-  color: #999;
-  flex: 1;
-}
-
-.reset-btn {
-  padding: 0.25rem 0.5rem;
-  background: #6c757d;
-  color: white;
-  border: none;
-  border-radius: 3px;
-  font-size: 0.8rem;
-  cursor: pointer;
-  transition: background 0.2s;
-}
-
-.reset-btn:hover {
-  background: #5a6268;
 }
 
 .actions {

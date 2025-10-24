@@ -49,7 +49,9 @@ let spectatedUserId = $state<string | null>(null);
 // File sharing state
 let sharedFiles = $state<FileMetadata[]>([]);
 let fileInput: HTMLInputElement;
+let gltfFileInput: HTMLInputElement;
 let uploadingFile = $state(false);
+let uploadingGltf = $state(false);
 let downloadProgress = $state<Map<string, number>>(new Map());
 
 onMount(() => {
@@ -93,6 +95,14 @@ onMount(() => {
     // Set up highlight callback for XR interactions
     syncedScene.setHighlightCallback(highlightObject);
 
+    // Set up GLTF blob provider
+    syncedScene.setGltfBlobProvider(async (fileId: string) => {
+      if (!fileShare) {
+        throw new Error("FileShare not initialized");
+      }
+      return await fileShare.requestFile(fileId);
+    });
+
     // Initialize user tracking
     userTracking = new UserTracking(scene, webrtcClient, client);
 
@@ -119,12 +129,16 @@ onMount(() => {
     // Set up file sharing event listeners
     fileShare.on("fileAdded", (metadata) => {
       console.log("File added:", metadata.name);
-      sharedFiles = fileShare.getSharedFiles();
+      if (fileShare) {
+        sharedFiles = fileShare.getSharedFiles();
+      }
     });
 
     fileShare.on("fileRemoved", (fileId) => {
       console.log("File removed:", fileId);
-      sharedFiles = fileShare.getSharedFiles();
+      if (fileShare) {
+        sharedFiles = fileShare.getSharedFiles();
+      }
     });
 
     fileShare.on("transferProgress", (progress) => {
@@ -136,21 +150,12 @@ onMount(() => {
       console.log("Transfer complete:", fileName);
       downloadProgress.delete(fileId);
       downloadProgress = new Map(downloadProgress);
-
-      // Auto-download the file
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = fileName;
-      a.click();
-      URL.revokeObjectURL(url);
     });
 
     fileShare.on("transferError", (fileId, error) => {
       console.error("Transfer error:", error);
       downloadProgress.delete(fileId);
       downloadProgress = new Map(downloadProgress);
-      alert(`File transfer error: ${error}`);
     });
 
     // Create initial cube at eye level and in front of user
@@ -334,17 +339,16 @@ function updateObjectCount() {
 
 function highlightObject(object: THREE.Object3D | null) {
   // Reset all objects to original color
-  for (const obj of syncedScene.getObjects()) {
-    const material = (obj as THREE.Mesh).material as THREE.MeshStandardMaterial;
-    material.color.setHex((obj as any).originalColor || 0x4ecdc4);
-  }
-
-  // Highlight selected object
-  if (object) {
-    const material = (object as THREE.Mesh)
-      .material as THREE.MeshStandardMaterial;
-    material.color.setHex(0xff6b6b); // Red highlight
-  }
+  // for (const obj of syncedScene.getObjects()) {
+  //   const material = (obj as THREE.Mesh).material as THREE.MeshStandardMaterial;
+  //   material.color.setHex((obj as any).originalColor || 0x4ecdc4);
+  // }
+  // // Highlight selected object
+  // if (object) {
+  //   const material = (object as THREE.Mesh)
+  //     .material as THREE.MeshStandardMaterial;
+  //   material.color.setHex(0xff6b6b); // Red highlight
+  // }
 }
 
 function addCube() {
@@ -586,7 +590,6 @@ async function handleFileUpload(event: Event) {
     sharedFiles = fileShare.getSharedFiles();
   } catch (error) {
     console.error("Failed to share file:", error);
-    alert("Failed to share file");
   } finally {
     uploadingFile = false;
     input.value = ""; // Reset input
@@ -601,6 +604,66 @@ function triggerFileUpload() {
 }
 
 /**
+ * Trigger GLTF file input click
+ */
+function triggerGltfUpload() {
+  gltfFileInput?.click();
+}
+
+/**
+ * Handle GLTF file upload
+ */
+async function handleGltfUpload(event: Event) {
+  const input = event.target as HTMLInputElement;
+  const file = input.files?.[0];
+
+  if (!file || !fileShare || !syncedScene) return;
+
+  // Validate file type
+  const isGltf =
+    file.name.toLowerCase().endsWith(".gltf") ||
+    file.name.toLowerCase().endsWith(".glb") ||
+    file.type === "model/gltf-binary" ||
+    file.type === "model/gltf+json";
+
+  if (!isGltf) {
+    input.value = "";
+    return;
+  }
+
+  uploadingGltf = true;
+
+  try {
+    // First, share the file so others can access it
+    const fileId = await fileShare.shareFile(file);
+    console.log("GLTF file shared:", file.name, fileId);
+    sharedFiles = fileShare.getSharedFiles();
+
+    // Then create a 3D object from it
+    const blob = new Blob([await file.arrayBuffer()], { type: file.type });
+    await syncedScene.createObject({
+      type: "gltf",
+      position: new THREE.Vector3(
+        Math.random() * 2 - 1,
+        1.0, // At a reasonable height
+        Math.random() * 2 - 3, // Between -1 and -4 meters in front
+      ),
+      scale: new THREE.Vector3(0.5, 0.5, 0.5), // Start with smaller scale
+      gltfFileId: fileId,
+      gltfBlob: blob,
+    });
+
+    updateDragControls();
+    updateObjectCount();
+  } catch (error) {
+    console.error("Failed to upload GLTF:", error);
+  } finally {
+    uploadingGltf = false;
+    input.value = ""; // Reset input
+  }
+}
+
+/**
  * Download a shared file
  */
 async function downloadFile(fileId: string, fileName: string) {
@@ -612,8 +675,49 @@ async function downloadFile(fileId: string, fileName: string) {
     await fileShare.requestFile(fileId);
   } catch (error) {
     console.error("Failed to download file:", error);
-    alert(`Failed to download file: ${error}`);
   }
+}
+
+/**
+ * Add a GLTF object to the scene from a shared file
+ */
+async function addGltfToScene(fileId: string, fileName: string) {
+  if (!fileShare || !syncedScene) return;
+
+  try {
+    console.log("Loading GLTF file:", fileName);
+    const blob = await fileShare.requestFile(fileId);
+
+    await syncedScene.createObject({
+      type: "gltf",
+      position: new THREE.Vector3(
+        Math.random() * 2 - 1,
+        1.0,
+        Math.random() * 2 - 3,
+      ),
+      scale: new THREE.Vector3(0.5, 0.5, 0.5),
+      gltfFileId: fileId,
+      gltfBlob: blob,
+    });
+
+    updateDragControls();
+    updateObjectCount();
+  } catch (error) {
+    console.error("Failed to add GLTF to scene:", error);
+  }
+}
+
+/**
+ * Check if a file is a GLTF/GLB file
+ */
+function isGltfFile(file: FileMetadata): boolean {
+  const name = file.name.toLowerCase();
+  return (
+    name.endsWith(".gltf") ||
+    name.endsWith(".glb") ||
+    file.type === "model/gltf-binary" ||
+    file.type === "model/gltf+json"
+  );
 }
 
 /**
@@ -797,11 +901,17 @@ function updateXRTracking() {
     <h3>Shared Files ({sharedFiles.length})</h3>
     <div class="file-items">
       {#each sharedFiles as file (file.id)}
-        <div class="file-item">
+        <div class="file-item" class:gltf-file={isGltfFile(file)}>
           <div class="file-info">
-            <span class="file-name">📄 {file.name}</span>
+            <span class="file-name">
+              {isGltfFile(file) ? "🎨" : "📄"}
+              {file.name}
+            </span>
             <span class="file-meta">
               {formatFileSize(file.size)} · by {file.ownerUsername}
+              {#if isGltfFile(file)}
+                <span class="gltf-badge">3D Model</span>
+              {/if}
             </span>
           </div>
           <div class="file-actions">
@@ -823,6 +933,14 @@ function updateXRTracking() {
                 Remove
               </button>
             {:else}
+              {#if isGltfFile(file)}
+                <button
+                  class="file-btn add-to-scene-btn"
+                  onclick={() => addGltfToScene(file.id, file.name)}
+                >
+                  Add to Scene
+                </button>
+              {/if}
               <button
                 class="file-btn download-btn"
                 onclick={() => downloadFile(file.id, file.name)}
@@ -864,12 +982,26 @@ function updateXRTracking() {
       onchange={handleFileUpload}
       style="display: none;"
     />
+    <input
+      type="file"
+      bind:this={gltfFileInput}
+      accept=".gltf,.glb,model/gltf-binary,model/gltf+json"
+      onchange={handleGltfUpload}
+      style="display: none;"
+    />
     <button
       onclick={triggerFileUpload}
       class="file-upload-btn"
       disabled={uploadingFile}
     >
       {uploadingFile ? "📤 Uploading..." : "📤 Share File"}
+    </button>
+    <button
+      onclick={triggerGltfUpload}
+      class="gltf-upload-btn"
+      disabled={uploadingGltf}
+    >
+      {uploadingGltf ? "🎨 Uploading Model..." : "🎨 Upload 3D Model"}
     </button>
   </div>
 </main>
@@ -1079,6 +1211,21 @@ button.xr-button:hover {
   transform: none;
 }
 
+.gltf-upload-btn {
+  background: #9b59b6;
+}
+
+.gltf-upload-btn:hover:not(:disabled) {
+  background: #8e44ad;
+  box-shadow: 0 4px 8px rgba(155, 89, 182, 0.3);
+}
+
+.gltf-upload-btn:disabled {
+  background: #95a5a6;
+  cursor: not-allowed;
+  transform: none;
+}
+
 .files-list {
   background: #1a1a2e;
   color: #fff;
@@ -1111,9 +1258,19 @@ button.xr-button:hover {
   transition: all 0.2s;
 }
 
+.file-item.gltf-file {
+  background: rgba(155, 89, 182, 0.1);
+  border-color: rgba(155, 89, 182, 0.3);
+}
+
 .file-item:hover {
   background: rgba(39, 174, 96, 0.15);
   border-color: rgba(39, 174, 96, 0.5);
+}
+
+.file-item.gltf-file:hover {
+  background: rgba(155, 89, 182, 0.15);
+  border-color: rgba(155, 89, 182, 0.5);
 }
 
 .file-info {
@@ -1132,6 +1289,19 @@ button.xr-button:hover {
 .file-meta {
   font-size: 0.8rem;
   color: #95a5a6;
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.gltf-badge {
+  background: rgba(155, 89, 182, 0.8);
+  color: white;
+  padding: 0.15rem 0.4rem;
+  border-radius: 3px;
+  font-size: 0.7rem;
+  font-weight: 600;
+  text-transform: uppercase;
 }
 
 .file-actions {
@@ -1170,6 +1340,17 @@ button.xr-button:hover {
   background: #c0392b;
   transform: translateY(-1px);
   box-shadow: 0 2px 4px rgba(231, 76, 60, 0.3);
+}
+
+.add-to-scene-btn {
+  background: #9b59b6;
+  color: white;
+}
+
+.add-to-scene-btn:hover {
+  background: #8e44ad;
+  transform: translateY(-1px);
+  box-shadow: 0 2px 4px rgba(155, 89, 182, 0.3);
 }
 
 .progress-bar {

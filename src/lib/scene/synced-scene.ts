@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import * as Y from 'yjs';
+import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import type { WebRTCClient } from '../messaging/webrtc-client';
 import { enableXRInteractions } from './interactions';
 
@@ -14,6 +15,7 @@ export interface SyncedObjectData {
   scale: { x: number; y: number; z: number };
   color?: number;
   metadata?: Record<string, any>;
+  gltfFileId?: string; // Reference to a shared GLTF file
 }
 
 /**
@@ -32,12 +34,14 @@ interface RealtimeTransformMessage {
  * Options for creating a synced object
  */
 export interface SyncedObjectOptions {
-  type?: 'cube' | 'sphere' | 'cylinder';
+  type?: 'cube' | 'sphere' | 'cylinder' | 'gltf';
   position?: THREE.Vector3;
   rotation?: THREE.Euler;
   scale?: THREE.Vector3;
   color?: number;
   metadata?: Record<string, any>;
+  gltfFileId?: string; // Reference to a shared GLTF file
+  gltfBlob?: Blob; // Optional blob for immediate GLTF loading
 }
 
 /**
@@ -61,6 +65,13 @@ export class SyncedScene {
   private yjsObserver: (() => void) | null = null;
   private onHighlightCallback?: (object: THREE.Object3D | null) => void;
 
+  // GLTF loader instance
+  private gltfLoader = new GLTFLoader();
+  // Cache for loaded GLTF models (fileId -> loaded scene)
+  private gltfCache = new Map<string, THREE.Group>();
+  // Callback for requesting GLTF file blobs
+  private gltfBlobProvider?: (fileId: string) => Promise<Blob>;
+
   constructor(scene: THREE.Scene, webrtcClient: WebRTCClient, ydoc: Y.Doc) {
     this.scene = scene;
     this.webrtcClient = webrtcClient;
@@ -75,6 +86,13 @@ export class SyncedScene {
    */
   setHighlightCallback(callback: (object: THREE.Object3D | null) => void): void {
     this.onHighlightCallback = callback;
+  }
+
+  /**
+   * Set a provider function for retrieving GLTF file blobs
+   */
+  setGltfBlobProvider(provider: (fileId: string) => Promise<Blob>): void {
+    this.gltfBlobProvider = provider;
   }
 
   /**
@@ -108,53 +126,85 @@ export class SyncedScene {
   /**
    * Create a synced Three.js object
    */
-  createObject(options: SyncedObjectOptions = {}): THREE.Object3D {
+  async createObject(options: SyncedObjectOptions = {}): Promise<THREE.Object3D> {
     const id = `object_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
 
-    const geometry = this.createGeometry(options.type || 'cube');
-    const material = new THREE.MeshStandardMaterial({
-      color: options.color ?? 0x4ecdc4,
-      metalness: 0.5,
-      roughness: 0.5,
-    });
+    let object: THREE.Object3D;
 
-    const mesh = new THREE.Mesh(geometry, material);
+    // Handle GLTF objects
+    if (options.type === 'gltf' && (options.gltfFileId || options.gltfBlob)) {
+      const group = new THREE.Group();
 
-    // Set transform
-    if (options.position) mesh.position.copy(options.position);
-    if (options.rotation) mesh.rotation.copy(options.rotation);
-    if (options.scale) mesh.scale.copy(options.scale);
+      // Set transform
+      if (options.position) group.position.copy(options.position);
+      if (options.rotation) group.rotation.copy(options.rotation);
+      if (options.scale) group.scale.copy(options.scale);
 
-    // Store metadata
-    (mesh as any).syncId = id;
-    (mesh as any).syncType = options.type || 'cube';
-    (mesh as any).originalColor = options.color ?? 0x4ecdc4;
+      // Store metadata
+      (group as any).syncId = id;
+      (group as any).syncType = 'gltf';
+      (group as any).gltfFileId = options.gltfFileId;
+      (group as any).isGltf = true;
+
+      object = group;
+
+      // Load GLTF model asynchronously
+      if (options.gltfBlob) {
+        await this.loadGltfFromBlob(group, options.gltfBlob, options.gltfFileId);
+      } else if (options.gltfFileId) {
+        // Will be loaded later via loadGltfForObject
+        (group as any).needsGltfLoad = true;
+      }
+    } else {
+      // Handle primitive objects (cube, sphere, cylinder)
+      const geometry = this.createGeometry(options.type || 'cube');
+      const material = new THREE.MeshStandardMaterial({
+        color: options.color ?? 0x4ecdc4,
+        metalness: 0.5,
+        roughness: 0.5,
+      });
+
+      const mesh = new THREE.Mesh(geometry, material);
+
+      // Set transform
+      if (options.position) mesh.position.copy(options.position);
+      if (options.rotation) mesh.rotation.copy(options.rotation);
+      if (options.scale) mesh.scale.copy(options.scale);
+
+      // Store metadata
+      (mesh as any).syncId = id;
+      (mesh as any).syncType = options.type || 'cube';
+      (mesh as any).originalColor = options.color ?? 0x4ecdc4;
+
+      object = mesh;
+    }
 
     // Create object data
     const objectData: SyncedObjectData = {
       id,
       type: options.type || 'cube',
-      position: { x: mesh.position.x, y: mesh.position.y, z: mesh.position.z },
-      rotation: { x: mesh.rotation.x, y: mesh.rotation.y, z: mesh.rotation.z },
-      scale: { x: mesh.scale.x, y: mesh.scale.y, z: mesh.scale.z },
+      position: { x: object.position.x, y: object.position.y, z: object.position.z },
+      rotation: { x: object.rotation.x, y: object.rotation.y, z: object.rotation.z },
+      scale: { x: object.scale.x, y: object.scale.y, z: object.scale.z },
       color: options.color ?? 0x4ecdc4,
       metadata: options.metadata,
+      gltfFileId: options.gltfFileId,
     };
 
     // Store locally
-    this.objects.set(id, mesh);
+    this.objects.set(id, object);
     this.objectData.set(id, objectData);
 
     // Add to scene
-    this.scene.add(mesh);
+    this.scene.add(object);
 
     // Enable XR interactions automatically
-    enableXRInteractions(mesh, this, this.onHighlightCallback);
+    enableXRInteractions(object, this, this.onHighlightCallback);
 
     // Sync to all peers (transactional)
     this.syncAll();
 
-    return mesh;
+    return object;
   }
 
   /**
@@ -301,6 +351,28 @@ export class SyncedScene {
    * Create a Three.js object from synced data
    */
   private createObjectFromData(data: SyncedObjectData): THREE.Object3D {
+    if (data.type === 'gltf' && data.gltfFileId) {
+      // Create a group for GLTF object
+      const group = new THREE.Group();
+      group.position.set(data.position.x, data.position.y, data.position.z);
+      group.rotation.set(data.rotation.x, data.rotation.y, data.rotation.z);
+      group.scale.set(data.scale.x, data.scale.y, data.scale.z);
+
+      (group as any).syncId = data.id;
+      (group as any).syncType = 'gltf';
+      (group as any).gltfFileId = data.gltfFileId;
+      (group as any).isGltf = true;
+      (group as any).needsGltfLoad = true;
+
+      // Load GLTF asynchronously
+      this.loadGltfForObject(group, data.gltfFileId).catch(error => {
+        console.error(`Failed to load GLTF for object ${data.id}:`, error);
+      });
+
+      return group;
+    }
+
+    // Handle primitive objects
     const geometry = this.createGeometry(data.type);
     const material = new THREE.MeshStandardMaterial({
       color: data.color ?? 0x4ecdc4,
@@ -385,6 +457,69 @@ export class SyncedScene {
   }
 
   /**
+   * Load a GLTF model from a blob
+   */
+  private async loadGltfFromBlob(group: THREE.Group, blob: Blob, fileId?: string): Promise<void> {
+    try {
+      const url = URL.createObjectURL(blob);
+      const gltf = await this.gltfLoader.loadAsync(url);
+      URL.revokeObjectURL(url);
+
+      // Cache the loaded scene
+      if (fileId) {
+        this.gltfCache.set(fileId, gltf.scene.clone());
+      }
+
+      // Add the model to the group
+      group.add(gltf.scene);
+
+      // Mark as loaded
+      (group as any).needsGltfLoad = false;
+
+      console.debug(`[SyncedScene] Loaded GLTF model for object ${(group as any).syncId}`);
+    } catch (error) {
+      console.error('[SyncedScene] Failed to load GLTF:', error);
+      throw error;
+    }
+  }
+
+  /**
+   * Load a GLTF model for an existing object
+   */
+  private async loadGltfForObject(group: THREE.Group, fileId: string): Promise<void> {
+    // Check cache first
+    if (this.gltfCache.has(fileId)) {
+      const cached = this.gltfCache.get(fileId)!;
+      group.add(cached.clone());
+      (group as any).needsGltfLoad = false;
+      console.debug(`[SyncedScene] Loaded GLTF from cache for object ${(group as any).syncId}`);
+      return;
+    }
+
+    // Request the blob from the provider
+    if (!this.gltfBlobProvider) {
+      throw new Error('No GLTF blob provider set');
+    }
+
+    const blob = await this.gltfBlobProvider(fileId);
+    await this.loadGltfFromBlob(group, blob, fileId);
+  }
+
+  /**
+   * Check if object is a GLTF object
+   */
+  isGltfObject(object: THREE.Object3D): boolean {
+    return (object as any).isGltf === true;
+  }
+
+  /**
+   * Get GLTF file ID for an object
+   */
+  getGltfFileId(object: THREE.Object3D): string | undefined {
+    return (object as any).gltfFileId;
+  }
+
+  /**
    * Clean up resources
    */
   destroy(): void {
@@ -398,6 +533,7 @@ export class SyncedScene {
       this.yjsObserver = null;
     }
 
+    this.gltfCache.clear();
     this.clear();
   }
 }

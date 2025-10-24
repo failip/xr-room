@@ -7,6 +7,8 @@ import {
   XRSharedSpace,
   setupXRInteractions,
 } from "$lib";
+import { FileShare } from "$lib/file-sharing/file-share";
+import type { FileMetadata } from "$lib/file-sharing/file-share";
 import { onMount, onDestroy } from "svelte";
 import * as Y from "yjs";
 import * as THREE from "three";
@@ -21,6 +23,7 @@ let syncedScene: SyncedScene;
 let userTracking: UserTracking | null = $state(null);
 let xrSharedSpace: XRSharedSpace | null = $state(null);
 let xrStore: ReturnType<typeof createXRStore>;
+let fileShare: FileShare | null = $state(null);
 
 // Three.js variables
 let canvas: HTMLCanvasElement;
@@ -29,6 +32,7 @@ let camera: THREE.PerspectiveCamera;
 let renderer: THREE.WebGLRenderer;
 let orbitControls: OrbitControls;
 let dragControls: DragControls;
+let gridHelper: THREE.GridHelper;
 
 // Interaction state
 let selectedObject: THREE.Object3D | null = $state<THREE.Object3D | null>(null);
@@ -41,6 +45,12 @@ let isInXR = $state(false);
 let trackedUserCount = $state(0);
 let isSpectating = $state(false);
 let spectatedUserId = $state<string | null>(null);
+
+// File sharing state
+let sharedFiles = $state<FileMetadata[]>([]);
+let fileInput: HTMLInputElement;
+let uploadingFile = $state(false);
+let downloadProgress = $state<Map<string, number>>(new Map());
 
 onMount(() => {
   // Initialize Yjs document
@@ -103,6 +113,46 @@ onMount(() => {
     // Initialize XR Shared Space manager
     xrSharedSpace = new XRSharedSpace(ydoc);
 
+    // Initialize file sharing
+    fileShare = new FileShare(webrtcClient, ydoc, client);
+
+    // Set up file sharing event listeners
+    fileShare.on("fileAdded", (metadata) => {
+      console.log("File added:", metadata.name);
+      sharedFiles = fileShare.getSharedFiles();
+    });
+
+    fileShare.on("fileRemoved", (fileId) => {
+      console.log("File removed:", fileId);
+      sharedFiles = fileShare.getSharedFiles();
+    });
+
+    fileShare.on("transferProgress", (progress) => {
+      downloadProgress.set(progress.fileId, progress.percentage);
+      downloadProgress = new Map(downloadProgress);
+    });
+
+    fileShare.on("transferComplete", (fileId, fileName, blob) => {
+      console.log("Transfer complete:", fileName);
+      downloadProgress.delete(fileId);
+      downloadProgress = new Map(downloadProgress);
+
+      // Auto-download the file
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = fileName;
+      a.click();
+      URL.revokeObjectURL(url);
+    });
+
+    fileShare.on("transferError", (fileId, error) => {
+      console.error("Transfer error:", error);
+      downloadProgress.delete(fileId);
+      downloadProgress = new Map(downloadProgress);
+      alert(`File transfer error: ${error}`);
+    });
+
     // Create initial cube at eye level and in front of user
     const initialCube = syncedScene.createObject({
       type: "cube",
@@ -141,6 +191,11 @@ onDestroy(() => {
   // Clean up user tracking
   if (userTracking) {
     userTracking.destroy();
+  }
+
+  // Clean up file sharing
+  if (fileShare) {
+    fileShare.destroy();
   }
 
   if (renderer) {
@@ -206,7 +261,7 @@ function initThreeScene() {
   scene.add(directionalLight);
 
   // Add grid helper at floor level
-  const gridHelper = new THREE.GridHelper(10, 10, 0x444444, 0x222222);
+  gridHelper = new THREE.GridHelper(10, 10, 0x444444, 0x222222);
   gridHelper.position.y = 0;
   scene.add(gridHelper);
 
@@ -258,6 +313,8 @@ function animate() {
       }
     }
   }
+
+  gridHelper.visible = !isInXR;
 
   renderer.render(scene, camera);
 }
@@ -513,6 +570,72 @@ function updateDragControls() {
 }
 
 /**
+ * Handle file upload
+ */
+async function handleFileUpload(event: Event) {
+  const input = event.target as HTMLInputElement;
+  const file = input.files?.[0];
+
+  if (!file || !fileShare) return;
+
+  uploadingFile = true;
+
+  try {
+    const fileId = await fileShare.shareFile(file);
+    console.log("File shared:", file.name, fileId);
+    sharedFiles = fileShare.getSharedFiles();
+  } catch (error) {
+    console.error("Failed to share file:", error);
+    alert("Failed to share file");
+  } finally {
+    uploadingFile = false;
+    input.value = ""; // Reset input
+  }
+}
+
+/**
+ * Trigger file input click
+ */
+function triggerFileUpload() {
+  fileInput?.click();
+}
+
+/**
+ * Download a shared file
+ */
+async function downloadFile(fileId: string, fileName: string) {
+  if (!fileShare) return;
+
+  try {
+    console.log("Requesting file:", fileName);
+    // The file will be auto-downloaded when transfer completes
+    await fileShare.requestFile(fileId);
+  } catch (error) {
+    console.error("Failed to download file:", error);
+    alert(`Failed to download file: ${error}`);
+  }
+}
+
+/**
+ * Remove a file (only if you own it)
+ */
+function removeFile(fileId: string) {
+  if (!fileShare) return;
+
+  fileShare.removeFile(fileId);
+  sharedFiles = fileShare.getSharedFiles();
+}
+
+/**
+ * Format file size for display
+ */
+function formatFileSize(bytes: number): string {
+  if (bytes < 1024) return bytes + " B";
+  if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + " KB";
+  return (bytes / (1024 * 1024)).toFixed(1) + " MB";
+}
+
+/**
  * Update XR tracking and send positions to other users
  */
 function updateXRTracking() {
@@ -670,6 +793,49 @@ function updateXRTracking() {
     </div>
   {/if}
 
+  <div class="files-list">
+    <h3>Shared Files ({sharedFiles.length})</h3>
+    <div class="file-items">
+      {#each sharedFiles as file (file.id)}
+        <div class="file-item">
+          <div class="file-info">
+            <span class="file-name">📄 {file.name}</span>
+            <span class="file-meta">
+              {formatFileSize(file.size)} · by {file.ownerUsername}
+            </span>
+          </div>
+          <div class="file-actions">
+            {#if downloadProgress.has(file.id)}
+              <div class="progress-bar">
+                <div
+                  class="progress-fill"
+                  style="width: {downloadProgress.get(file.id)}%"
+                ></div>
+                <span class="progress-text">
+                  {downloadProgress.get(file.id)?.toFixed(0)}%
+                </span>
+              </div>
+            {:else if file.ownerId === client}
+              <button
+                class="file-btn remove-btn"
+                onclick={() => removeFile(file.id)}
+              >
+                Remove
+              </button>
+            {:else}
+              <button
+                class="file-btn download-btn"
+                onclick={() => downloadFile(file.id, file.name)}
+              >
+                Download
+              </button>
+            {/if}
+          </div>
+        </div>
+      {/each}
+    </div>
+  </div>
+
   <div class="scene-container">
     <canvas bind:this={canvas}></canvas>
     <div class="instructions">
@@ -689,6 +855,22 @@ function updateXRTracking() {
       <button onclick={enterAR} class="xr-button">Enter AR</button>
       <button onclick={enterVR} class="xr-button">Enter VR</button>
     {/if}
+  </div>
+
+  <div class="file-actions">
+    <input
+      type="file"
+      bind:this={fileInput}
+      onchange={handleFileUpload}
+      style="display: none;"
+    />
+    <button
+      onclick={triggerFileUpload}
+      class="file-upload-btn"
+      disabled={uploadingFile}
+    >
+      {uploadingFile ? "📤 Uploading..." : "📤 Share File"}
+    </button>
   </div>
 </main>
 
@@ -876,5 +1058,146 @@ button.xr-button {
 button.xr-button:hover {
   background: #8e44ad;
   box-shadow: 0 4px 8px rgba(155, 89, 182, 0.3);
+}
+
+.file-actions {
+  margin: 1rem 0;
+}
+
+.file-upload-btn {
+  background: #27ae60;
+}
+
+.file-upload-btn:hover:not(:disabled) {
+  background: #229954;
+  box-shadow: 0 4px 8px rgba(39, 174, 96, 0.3);
+}
+
+.file-upload-btn:disabled {
+  background: #95a5a6;
+  cursor: not-allowed;
+  transform: none;
+}
+
+.files-list {
+  background: #1a1a2e;
+  color: #fff;
+  padding: 1rem;
+  border-radius: 8px;
+  margin: 1rem 0;
+  border: 1px solid #27ae60;
+}
+
+.files-list h3 {
+  margin: 0 0 1rem 0;
+  font-size: 1.1rem;
+  color: #27ae60;
+}
+
+.file-items {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
+.file-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0.75rem;
+  background: rgba(39, 174, 96, 0.1);
+  border-radius: 4px;
+  border: 1px solid rgba(39, 174, 96, 0.3);
+  transition: all 0.2s;
+}
+
+.file-item:hover {
+  background: rgba(39, 174, 96, 0.15);
+  border-color: rgba(39, 174, 96, 0.5);
+}
+
+.file-info {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  flex: 1;
+}
+
+.file-name {
+  font-weight: 500;
+  color: #fff;
+  font-size: 0.95rem;
+}
+
+.file-meta {
+  font-size: 0.8rem;
+  color: #95a5a6;
+}
+
+.file-actions {
+  display: flex;
+  gap: 0.5rem;
+  align-items: center;
+}
+
+.file-btn {
+  padding: 0.4rem 0.8rem;
+  border: none;
+  border-radius: 4px;
+  font-size: 0.85rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.2s;
+}
+
+.download-btn {
+  background: #3498db;
+  color: white;
+}
+
+.download-btn:hover {
+  background: #2980b9;
+  transform: translateY(-1px);
+  box-shadow: 0 2px 4px rgba(52, 152, 219, 0.3);
+}
+
+.remove-btn {
+  background: #e74c3c;
+  color: white;
+}
+
+.remove-btn:hover {
+  background: #c0392b;
+  transform: translateY(-1px);
+  box-shadow: 0 2px 4px rgba(231, 76, 60, 0.3);
+}
+
+.progress-bar {
+  position: relative;
+  width: 120px;
+  height: 24px;
+  background: rgba(255, 255, 255, 0.1);
+  border-radius: 4px;
+  overflow: hidden;
+}
+
+.progress-fill {
+  position: absolute;
+  top: 0;
+  left: 0;
+  height: 100%;
+  background: linear-gradient(90deg, #3498db, #2ecc71);
+  transition: width 0.3s ease;
+}
+
+.progress-text {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  font-size: 0.75rem;
+  font-weight: 600;
+  color: white;
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.5);
 }
 </style>

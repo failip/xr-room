@@ -3,6 +3,7 @@ import * as Y from 'yjs';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import type { WebRTCClient } from '../messaging/webrtc-client';
 import { enableXRInteractions } from './interactions';
+import { MeshoptDecoder } from 'three/examples/jsm/libs/meshopt_decoder.module.js';
 
 /**
  * Represents a synced object in the scene
@@ -65,8 +66,11 @@ export class SyncedScene {
   private yjsObserver: (() => void) | null = null;
   private onHighlightCallback?: (object: THREE.Object3D | null) => void;
 
+  // Track latest timestamp per object per peer for realtime updates
+  private latestTimestamps = new Map<string, Map<string, number>>();
+
   // GLTF loader instance
-  private gltfLoader = new GLTFLoader();
+  private gltfLoader = new GLTFLoader().setMeshoptDecoder(MeshoptDecoder);
   // Cache for loaded GLTF models (fileId -> loaded scene)
   private gltfCache = new Map<string, THREE.Group>();
   // Callback for requesting GLTF file blobs
@@ -102,7 +106,7 @@ export class SyncedScene {
     // Listen for realtime transform updates from peers
     this.realtimeMessageHandler = (message, from, username) => {
       if (message.type === 'realtime-transform') {
-        this.handleRealtimeUpdate(message as RealtimeTransformMessage);
+        this.handleRealtimeUpdate(message as RealtimeTransformMessage, from);
       }
     };
     this.webrtcClient.on('messageReceived', this.realtimeMessageHandler);
@@ -216,6 +220,7 @@ export class SyncedScene {
       this.scene.remove(object);
       this.objects.delete(id);
       this.objectData.delete(id);
+      this.latestTimestamps.delete(id);
       this.syncAll();
     }
   }
@@ -292,20 +297,41 @@ export class SyncedScene {
   /**
    * Handle incoming realtime updates from peers
    */
-  private handleRealtimeUpdate(message: RealtimeTransformMessage): void {
+  private handleRealtimeUpdate(message: RealtimeTransformMessage, peerId: string): void {
     const object = this.objects.get(message.objectId);
-    if (object) {
-      object.position.set(message.position.x, message.position.y, message.position.z);
-      object.rotation.set(message.rotation.x, message.rotation.y, message.rotation.z);
-      object.scale.set(message.scale.x, message.scale.y, message.scale.z);
+    if (!object) return;
 
-      // Update local data
-      const data = this.objectData.get(message.objectId);
-      if (data) {
-        data.position = message.position;
-        data.rotation = message.rotation;
-        data.scale = message.scale;
-      }
+    // Get or create timestamp map for this object
+    let objectTimestamps = this.latestTimestamps.get(message.objectId);
+    if (!objectTimestamps) {
+      objectTimestamps = new Map<string, number>();
+      this.latestTimestamps.set(message.objectId, objectTimestamps);
+    }
+
+    // Check if this update is newer than the latest from this peer
+    const latestTimestamp = objectTimestamps.get(peerId) ?? 0;
+    if (message.timestamp < latestTimestamp) {
+      console.debug(
+        `[SyncedScene] Ignoring out-of-order update for object ${message.objectId} from ${peerId}: ` +
+        `${message.timestamp} < ${latestTimestamp}`
+      );
+      return;
+    }
+
+    // Update timestamp for this peer
+    objectTimestamps.set(peerId, message.timestamp);
+
+    // Apply the update
+    object.position.set(message.position.x, message.position.y, message.position.z);
+    object.rotation.set(message.rotation.x, message.rotation.y, message.rotation.z);
+    object.scale.set(message.scale.x, message.scale.y, message.scale.z);
+
+    // Update local data
+    const data = this.objectData.get(message.objectId);
+    if (data) {
+      data.position = message.position;
+      data.rotation = message.rotation;
+      data.scale = message.scale;
     }
   }
 
@@ -453,6 +479,7 @@ export class SyncedScene {
     }
     this.objects.clear();
     this.objectData.clear();
+    this.latestTimestamps.clear();
     this.syncAll();
   }
 
@@ -461,9 +488,7 @@ export class SyncedScene {
    */
   private async loadGltfFromBlob(group: THREE.Group, blob: Blob, fileId?: string): Promise<void> {
     try {
-      const url = URL.createObjectURL(blob);
-      const gltf = await this.gltfLoader.loadAsync(url);
-      URL.revokeObjectURL(url);
+      const gltf = await this.gltfLoader.parseAsync(await blob.arrayBuffer(), '');
 
       // Cache the loaded scene
       if (fileId) {

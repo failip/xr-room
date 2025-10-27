@@ -1,3 +1,5 @@
+import { env } from "$env/dynamic/public";
+
 interface WebRTCClientEvents {
   connected: (clientId: string, room: string) => void;
   disconnected: () => void;
@@ -36,6 +38,11 @@ class WebRTCClient {
 
   private readonly iceServers: RTCIceServer[] = [
     { urls: 'stun:stun.mlpotentials.com:3478' },
+    {
+      urls: 'turn:turn.mlpotentials.com:3478',
+      username: env.PUBLIC_COTURN_USERNAME,
+      credential: env.PUBLIC_COTURN_PASSWORD
+    }
   ];
 
   constructor(username: string, room: string) {
@@ -186,7 +193,9 @@ class WebRTCClient {
       return; // Already have connection
     }
 
-    const connection = new RTCPeerConnection({ iceServers: this.iceServers });
+    const connection = new RTCPeerConnection({
+      iceServers: this.iceServers,
+    });
 
     const peer: PeerConnection = {
       id: clientId,
@@ -221,6 +230,21 @@ class WebRTCClient {
       } else if (connection.connectionState === 'disconnected' || connection.connectionState === 'failed') {
         peer.connected = false;
         this.emit('peerDisconnected', clientId, username);
+
+        // Attempt to reconnect to the peer
+        console.debug(`Peer connection with ${username} disconnected. Attempting to reconnect.`);
+        this.removePeerConnection(clientId);
+
+        // To prevent both sides from trying to reconnect at the same time,
+        // we'll use the client ID to determine who initiates.
+        // The client with the "greater" ID will be the initiator.
+        // A random delay is added to further prevent race conditions.
+        if (this.clientId && this.clientId > clientId) {
+          setTimeout(() => {
+            console.debug(`Re-initiating connection to ${username} (${clientId})`);
+            this.createPeerConnection(clientId, username, true);
+          }, 100 + Math.random() * 1000);
+        }
       }
     };
 
@@ -283,7 +307,6 @@ class WebRTCClient {
     if (peer) {
       peer.connection.close();
       this.peers.delete(clientId);
-      this.emit('peerDisconnected', clientId, peer.username);
     }
   }
 

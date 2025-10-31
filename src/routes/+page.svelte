@@ -135,13 +135,23 @@ onMount(() => {
       }
     });
 
-    taskManager.on("target-hit", (event) => {
-      if (event.type === "target-hit") {
-        taskScore += event.points;
-        targetsHit++;
-        console.log(
-          `Target hit: ${event.target.label} (+${event.points} points)`,
-        );
+    taskManager.on("sphere-placed", (event) => {
+      if (event.type === "sphere-placed") {
+        const state = taskManager?.getTaskState();
+        if (state) {
+          taskScore = state.score;
+          targetsHit = state.targetsHit.size;
+        }
+
+        if (event.isCorrect) {
+          console.log(
+            `Sphere placed correctly! Distance: ${event.distance?.toFixed(2)}m to ${event.closestTarget?.label}`,
+          );
+        } else {
+          console.log(
+            `Sphere placed. Distance: ${event.distance?.toFixed(2)}m to nearest target`,
+          );
+        }
       }
     });
 
@@ -226,13 +236,6 @@ onMount(() => {
       downloadProgress = new Map(downloadProgress);
     });
 
-    // Create initial cube at eye level and in front of user
-    const initialCube = syncedScene.createObject({
-      type: "cube",
-      position: new THREE.Vector3(0, 1.5, -2),
-      color: 0x4ecdc4,
-    });
-
     // Initialize DragControls after objects are created
     initDragControls();
 
@@ -245,6 +248,11 @@ onMount(() => {
 onDestroy(() => {
   if (renderer) {
     renderer.setAnimationLoop(null);
+  }
+
+  // Remove canvas event listener
+  if (canvas) {
+    canvas.removeEventListener("click", handleCanvasClick);
   }
 
   // Dispose controls first to prevent errors when cleaning up objects
@@ -269,6 +277,11 @@ onDestroy(() => {
   // Clean up file sharing
   if (fileShare) {
     fileShare.destroy();
+  }
+
+  // Clean up task manager
+  if (taskManager) {
+    taskManager.destroy();
   }
 
   if (renderer) {
@@ -313,6 +326,13 @@ function initThreeScene() {
 
   // Initialize XR Store
   xrStore = createXRStore(canvas, scene, () => camera, renderer.xr, {
+    controller: {
+      model: false,
+    },
+    hand: {
+      model: false,
+    },
+
     customSessionInit: {
       requiredFeatures: [
         "local-floor",
@@ -352,6 +372,9 @@ function initThreeScene() {
   orbitControls.minDistance = 1;
   orbitControls.maxDistance = 50;
   orbitControls.maxPolarAngle = Math.PI / 2;
+
+  // Add canvas click handler for sphere placement
+  canvas.addEventListener("click", handleCanvasClick);
 
   // Handle window resize
   window.addEventListener("resize", onWindowResize);
@@ -482,7 +505,89 @@ function clearCurrentTask() {
   taskManager.clearTask();
 }
 
+/**
+ * Handle canvas click for sphere placement
+ */
+function handleCanvasClick(event: MouseEvent) {
+  if (!taskManager || !taskManager.getCurrentTask()) return;
+
+  // Don't place spheres if drag controls are active (dragging objects)
+  if (dragControls && dragControls.enabled) {
+    // Check if we're hovering over a draggable object
+    const isDragging = (dragControls as any)._selected !== null;
+    if (isDragging) return;
+  }
+
+  // Calculate normalized device coordinates
+  const rect = canvas.getBoundingClientRect();
+  const x = ((event.clientX - rect.left) / rect.width) * 2 - 1;
+  const y = -((event.clientY - rect.top) / rect.height) * 2 + 1;
+
+  // Raycast from camera
+  const raycaster = new THREE.Raycaster();
+  raycaster.setFromCamera(new THREE.Vector2(x, y), camera);
+
+  // Try to find intersection with surfaces
+  const origin = raycaster.ray.origin;
+  const direction = raycaster.ray.direction;
+  const intersectionPoint = taskManager.raycastToSurface(origin, direction);
+
+  if (intersectionPoint) {
+    // Place sphere at intersection point
+    taskManager.placeSphere(client, intersectionPoint);
+  }
+}
+
+/**
+ * Handle XR controller select event for sphere placement
+ */
+function handleXRSelect(event: any) {
+  if (!taskManager || !taskManager.getCurrentTask()) return;
+
+  const controller = event.target;
+  const session = renderer.xr.getSession();
+  if (!session) return;
+
+  // Get reference space
+  const referenceSpace = renderer.xr.getReferenceSpace();
+  if (!referenceSpace) return;
+
+  // Get the XR frame
+  const frame = renderer.xr.getFrame();
+  if (!frame) return;
+
+  // Get the input source
+  const inputSource = event.data?.inputSource || controller.inputSource;
+  if (!inputSource) return;
+
+  try {
+    // Get the grip space (controller position)
+    const gripPose = frame.getPose(inputSource.gripSpace, referenceSpace);
+    if (!gripPose) return;
+
+    // Create a ray from the controller
+    const controllerMatrix = new THREE.Matrix4().fromArray(
+      gripPose.transform.matrix,
+    );
+    const origin = new THREE.Vector3();
+    const direction = new THREE.Vector3(0, 0, -1); // Forward direction
+
+    origin.setFromMatrixPosition(controllerMatrix);
+    direction.transformDirection(controllerMatrix);
+
+    // Raycast to find surface intersection
+    const intersectionPoint = taskManager.raycastToSurface(origin, direction);
+
+    if (intersectionPoint) {
+      taskManager.placeSphere(client, intersectionPoint);
+    }
+  } catch (error) {
+    console.error("Error handling XR select:", error);
+  }
+}
+
 function checkTargetHit(position: THREE.Vector3) {
+  // Legacy method - kept for compatibility but no longer used
   if (!taskManager) return;
   const hit = taskManager.checkHit(position);
   if (hit) {
@@ -527,6 +632,9 @@ function enterAR() {
           xrSharedSpace.requestSharedSpace(session, renderer);
           session.addEventListener("end", onXRSessionEnded);
         }
+
+        // Set up XR controller listeners for sphere placement
+        setupXRControllers();
       })
       .catch((error) => {
         console.error("Failed to enter AR:", error);
@@ -555,6 +663,9 @@ function enterVR() {
           xrSharedSpace.requestSharedSpace(session, renderer);
           session.addEventListener("end", onXRSessionEnded);
         }
+
+        // Set up XR controller listeners for sphere placement
+        setupXRControllers();
       })
       .catch((error) => {
         console.error("Failed to enter VR:", error);
@@ -564,6 +675,21 @@ function enterVR() {
         }
       });
   }
+}
+
+/**
+ * Set up XR controller event listeners
+ */
+function setupXRControllers() {
+  // Get controllers from renderer
+  const controller1 = renderer.xr.getController(0);
+  const controller2 = renderer.xr.getController(1);
+
+  // Add select event listeners
+  controller1.addEventListener("select", handleXRSelect);
+  controller2.addEventListener("select", handleXRSelect);
+
+  console.log("XR controllers set up for sphere placement");
 }
 
 /**
@@ -759,7 +885,7 @@ async function handleGltfUpload(event: Event) {
         1.0, // At a reasonable height
         Math.random() * 2 - 3, // Between -1 and -4 meters in front
       ),
-      scale: new THREE.Vector3(0.5, 0.5, 0.5), // Start with smaller scale
+      scale: new THREE.Vector3(0.5, 0.5, 0.2), // Start with smaller scale
       gltfFileId: fileId,
       gltfBlob: blob,
     });

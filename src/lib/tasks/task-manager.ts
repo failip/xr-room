@@ -25,11 +25,21 @@ interface TaskState {
 }
 
 /**
+ * User sphere placement tracking
+ */
+interface UserSphere {
+  userId: string;
+  sphere: THREE.Mesh;
+  position: THREE.Vector3;
+  isCorrect: boolean;
+}
+
+/**
  * Event types for task manager
  */
 export type TaskEvent =
   | { type: 'task-loaded'; task: Task }
-  | { type: 'target-hit'; targetId: string; target: Target; points: number }
+  | { type: 'sphere-placed'; userId: string; position: THREE.Vector3; isCorrect: boolean; closestTarget?: Target; distance?: number }
   | { type: 'task-completed'; taskId: string; score: number }
   | { type: 'task-cleared' };
 
@@ -53,12 +63,15 @@ export class TaskManager {
   private targets = new Map<string, THREE.Object3D>();
   private signs = new Map<string, THREE.Object3D>();
 
+  // User sphere placements
+  private userSpheres = new Map<string, UserSphere>();
+
   // Event listeners
   private eventListeners = new Map<string, Array<(event: TaskEvent) => void>>();
 
-  // Raycaster for hit detection
+  // Raycaster for surface detection
   private raycaster = new THREE.Raycaster();
-  private hitRadius = 0.5; // Default hit detection radius
+  private hitRadius = 1.0; // Default hit detection radius for targets
 
   // Yjs observer
   private yjsObserver: (() => void) | null = null;
@@ -299,6 +312,12 @@ export class TaskManager {
     }
     this.signs.clear();
 
+    // Remove user spheres
+    for (const userSphere of this.userSpheres.values()) {
+      this.scene.remove(userSphere.sphere);
+    }
+    this.userSpheres.clear();
+
     this.currentTask = null;
     this.taskState = null;
   }
@@ -397,8 +416,32 @@ export class TaskManager {
     // Add panel to container
     container.add(panel);
 
-    // Set position in 3D space
-    container.position.set(sign.position[0], sign.position[1], sign.position[2]);
+    // Calculate position above the center of all surfaces
+    let centerPosition = new THREE.Vector3();
+    let maxY = -Infinity;
+
+    if (this.surfaces.size > 0) {
+      const box = new THREE.Box3();
+
+      // Compute bounding box for all surfaces
+      for (const surface of this.surfaces.values()) {
+        const surfaceBox = new THREE.Box3().setFromObject(surface);
+        box.union(surfaceBox);
+      }
+
+      // Get center of the bounding box
+      box.getCenter(centerPosition);
+
+      // Get the top of the bounding box
+      maxY = box.max.y;
+
+      // Position sign above the center, at the top of the GLTF object
+      const heightOffset = 2.0; // Offset above the model
+      container.position.set(centerPosition.x, maxY + heightOffset, centerPosition.z);
+    } else {
+      // Fallback to original positioning if no surfaces loaded yet
+      container.position.set(sign.position[0] + 0.5, sign.position[1], sign.position[2]);
+    }
 
     // Scale appropriately for the sign width
     const scale = sign.width; // 400 is a reasonable base size for the panel
@@ -538,7 +581,140 @@ export class TaskManager {
   }
 
   /**
-   * Check if a position hits a target
+   * Place a sphere at a position (typically from a click/raycast on the surface)
+   * Each user can only place one sphere at a time
+   */
+  placeSphere(userId: string, position: THREE.Vector3, camera?: THREE.Camera): void {
+    if (!this.currentTask || !this.taskState) return;
+
+    // Remove existing sphere for this user
+    const existingSphere = this.userSpheres.get(userId);
+    if (existingSphere) {
+      this.scene.remove(existingSphere.sphere);
+      this.userSpheres.delete(userId);
+    }
+
+    // Find closest target and calculate distance
+    let closestTarget: Target | null = null;
+    let closestDistance = Infinity;
+
+    for (const [targetId, targetObject] of this.targets) {
+      const distance = position.distanceTo(targetObject.position);
+      if (distance < closestDistance) {
+        closestDistance = distance;
+        closestTarget = (targetObject as any).targetData as Target;
+      }
+    }
+
+    // Determine if placement is correct (within hit radius)
+    const hitRadius = closestTarget?.radius ?? this.hitRadius;
+    const isCorrect = closestDistance <= hitRadius;
+
+    // Create the sphere
+    const geometry = new THREE.SphereGeometry(0.1, 32, 32);
+    const material = new THREE.MeshStandardMaterial({
+      color: isCorrect ? 0x00ff00 : 0xff0000, // Green if correct, red if not
+      metalness: 0.3,
+      roughness: 0.7,
+      emissive: isCorrect ? 0x00ff00 : 0xff0000,
+      emissiveIntensity: 0.5,
+    });
+    const sphere = new THREE.Mesh(geometry, material);
+    sphere.position.copy(position);
+
+    // Store user sphere data
+    const userSphere: UserSphere = {
+      userId,
+      sphere,
+      position: position.clone(),
+      isCorrect,
+    };
+
+    this.userSpheres.set(userId, userSphere);
+    this.scene.add(sphere);
+
+    // If correct, mark target as hit
+    if (isCorrect && closestTarget) {
+      const targetId = this.findTargetIdByData(closestTarget);
+      if (targetId && !this.taskState.targetsHit.has(targetId)) {
+        this.taskState.targetsHit.add(targetId);
+        this.taskState.score += closestTarget.points;
+
+        // Apply visual feedback to target
+        const targetObject = this.targets.get(targetId);
+        if (targetObject) {
+          this.applyTargetHitVisuals(targetObject);
+        }
+
+        // Check if task is completed
+        if (this.taskState.targetsHit.size === this.taskState.totalTargets) {
+          this.taskState.completed = true;
+          this.emit({
+            type: 'task-completed',
+            taskId: this.taskState.taskId,
+            score: this.taskState.score
+          });
+        }
+
+        // Sync task state
+        this.syncTaskState();
+      }
+    }
+
+    // Emit sphere placement event
+    this.emit({
+      type: 'sphere-placed',
+      userId,
+      position: position.clone(),
+      isCorrect,
+      closestTarget: closestTarget || undefined,
+      distance: closestDistance,
+    });
+
+    console.log(
+      `Sphere placed by ${userId}: ${isCorrect ? 'CORRECT' : 'INCORRECT'} ` +
+      `(distance: ${closestDistance.toFixed(2)}m from target)`
+    );
+  }
+
+  /**
+   * Raycast from camera/controller to find a surface intersection
+   * Returns the intersection point, or null if no intersection
+   */
+  raycastToSurface(origin: THREE.Vector3, direction: THREE.Vector3): THREE.Vector3 | null {
+    this.raycaster.set(origin, direction);
+
+    // Get all surface objects
+    const surfaceObjects: THREE.Object3D[] = [];
+    for (const surface of this.surfaces.values()) {
+      surfaceObjects.push(surface);
+    }
+
+    // Raycast against surfaces
+    const intersects = this.raycaster.intersectObjects(surfaceObjects, true);
+
+    if (intersects.length > 0) {
+      return intersects[0].point.clone();
+    }
+
+    return null;
+  }
+
+  /**
+   * Helper to find target ID by target data
+   */
+  private findTargetIdByData(targetData: Target): string | null {
+    for (const [targetId, targetObject] of this.targets) {
+      if ((targetObject as any).targetData === targetData) {
+        return targetId;
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Check if a position hits a target (legacy method, kept for compatibility)
+   * @deprecated Use placeSphere() instead
    */
   checkHit(position: THREE.Vector3): Target | null {
     if (!this.currentTask || !this.taskState) return null;
@@ -561,7 +737,8 @@ export class TaskManager {
   }
 
   /**
-   * Handle a target being hit
+   * Handle a target being hit (legacy method)
+   * @deprecated Handled internally by placeSphere()
    */
   private handleTargetHit(targetId: string, target: Target): void {
     if (!this.taskState) return;
@@ -573,30 +750,8 @@ export class TaskManager {
     // Visual feedback - change color or hide
     const targetObject = this.targets.get(targetId);
     if (targetObject) {
-      // Make semi-transparent to show it's been hit
-      targetObject.traverse((child) => {
-        if ((child as THREE.Mesh).isMesh) {
-          const mesh = child as THREE.Mesh;
-          if (Array.isArray(mesh.material)) {
-            mesh.material.forEach(mat => {
-              mat.transparent = true;
-              mat.opacity = 0.3;
-            });
-          } else {
-            mesh.material.transparent = true;
-            mesh.material.opacity = 0.3;
-          }
-        }
-      });
+      this.applyTargetHitVisuals(targetObject);
     }
-
-    // Emit event
-    this.emit({
-      type: 'target-hit',
-      targetId,
-      target,
-      points: target.points
-    });
 
     // Check if task is completed
     if (this.taskState.targetsHit.size === this.taskState.totalTargets) {

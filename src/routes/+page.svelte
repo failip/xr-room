@@ -6,7 +6,9 @@ import {
   UserTracking,
   XRSharedSpace,
   setupXRInteractions,
+  TaskManager,
 } from "$lib";
+import type { Task, TaskEvent } from "$lib";
 import { FileShare } from "$lib/file-sharing/file-share";
 import type { FileMetadata } from "$lib/file-sharing/file-share";
 import { onMount, onDestroy } from "svelte";
@@ -15,6 +17,8 @@ import * as THREE from "three";
 import { createXRStore } from "@pmndrs/xr";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { DragControls } from "three/examples/jsm/controls/DragControls.js";
+import { reversePainterSortStable } from "@pmndrs/uikit";
+import { forwardHtmlEvents } from "@pmndrs/pointer-events";
 
 let webrtcClient: WebRTCClient;
 let yjsProvider: WebRTCYjsProvider;
@@ -24,6 +28,7 @@ let userTracking: UserTracking | null = $state(null);
 let xrSharedSpace: XRSharedSpace | null = $state(null);
 let xrStore: ReturnType<typeof createXRStore>;
 let fileShare: FileShare | null = $state(null);
+let taskManager: TaskManager | null = $state(null);
 
 // Three.js variables
 let canvas: HTMLCanvasElement;
@@ -33,6 +38,7 @@ let renderer: THREE.WebGLRenderer;
 let orbitControls: OrbitControls;
 let dragControls: DragControls;
 let gridHelper: THREE.GridHelper;
+let updatePointerEvents: (delta: number) => void;
 
 // Interaction state
 let selectedObject: THREE.Object3D | null = $state<THREE.Object3D | null>(null);
@@ -45,6 +51,14 @@ let isInXR = $state(false);
 let trackedUserCount = $state(0);
 let isSpectating = $state(false);
 let spectatedUserId = $state<string | null>(null);
+
+// Task state
+let availableTasks = $state<Task[]>([]);
+let currentTask = $state<Task | null>(null);
+let taskScore = $state(0);
+let targetsHit = $state(0);
+let totalTargets = $state(0);
+let taskCompleted = $state(false);
 
 // File sharing state
 let sharedFiles = $state<FileMetadata[]>([]);
@@ -102,6 +116,60 @@ onMount(() => {
       }
       return await fileShare.requestFile(fileId);
     });
+
+    // Initialize task manager
+    taskManager = new TaskManager(scene, syncedScene, ydoc);
+
+    // Set up task event listeners
+    taskManager.on("task-loaded", (event) => {
+      if (event.type === "task-loaded") {
+        currentTask = event.task;
+        const state = taskManager?.getTaskState();
+        if (state) {
+          taskScore = state.score;
+          targetsHit = state.targetsHit.size;
+          totalTargets = state.totalTargets;
+          taskCompleted = state.completed;
+        }
+        console.log("Task loaded:", event.task.title);
+      }
+    });
+
+    taskManager.on("target-hit", (event) => {
+      if (event.type === "target-hit") {
+        taskScore += event.points;
+        targetsHit++;
+        console.log(
+          `Target hit: ${event.target.label} (+${event.points} points)`,
+        );
+      }
+    });
+
+    taskManager.on("task-completed", (event) => {
+      if (event.type === "task-completed") {
+        taskCompleted = true;
+        console.log(`Task completed! Final score: ${event.score}`);
+      }
+    });
+
+    taskManager.on("task-cleared", () => {
+      currentTask = null;
+      taskScore = 0;
+      targetsHit = 0;
+      totalTargets = 0;
+      taskCompleted = false;
+    });
+
+    // Load task configuration
+    taskManager
+      .loadConfig("/tasks/task.json")
+      .then(() => {
+        availableTasks = taskManager?.getAvailableTasks() ?? [];
+        console.log(`Loaded ${availableTasks.length} tasks`);
+      })
+      .catch((error) => {
+        console.error("Failed to load task config:", error);
+      });
 
     // Initialize user tracking
     userTracking = new UserTracking(scene, webrtcClient, client);
@@ -236,6 +304,12 @@ function initThreeScene() {
   renderer.setSize(canvas.clientWidth, canvas.clientHeight);
   renderer.setPixelRatio(window.devicePixelRatio);
   renderer.xr.enabled = true;
+  renderer.localClippingEnabled = true;
+  renderer.setTransparentSort(reversePainterSortStable);
+
+  // Initialize pointer events for uikit interaction
+  const { update } = forwardHtmlEvents(canvas, camera, scene);
+  updatePointerEvents = update;
 
   // Initialize XR Store
   xrStore = createXRStore(canvas, scene, () => camera, renderer.xr, {
@@ -294,6 +368,16 @@ function animate() {
   const time = performance.now();
   const delta = prevTime == null ? 0 : time - prevTime;
   prevTime = time;
+
+  // Update pointer events for uikit interaction
+  if (updatePointerEvents) {
+    updatePointerEvents(delta);
+  }
+
+  // Update task manager (for uikit elements)
+  if (taskManager) {
+    taskManager.update(delta);
+  }
 
   // Update XR store (handles controllers, hand tracking, etc.)
   if (xrStore) {
@@ -377,6 +461,33 @@ function addSphere() {
   });
   updateDragControls();
   updateObjectCount();
+}
+
+async function loadTask(taskId: string) {
+  if (!taskManager) {
+    console.error("Task manager not initialized");
+    return;
+  }
+
+  try {
+    await taskManager.loadTask(taskId);
+    console.log(`Task loaded: ${taskId}`);
+  } catch (error) {
+    console.error("Failed to load task:", error);
+  }
+}
+
+function clearCurrentTask() {
+  if (!taskManager) return;
+  taskManager.clearTask();
+}
+
+function checkTargetHit(position: THREE.Vector3) {
+  if (!taskManager) return;
+  const hit = taskManager.checkHit(position);
+  if (hit) {
+    console.log(`Hit target: ${hit.label}`);
+  }
 }
 
 function clearScene() {
@@ -959,10 +1070,40 @@ function updateXRTracking() {
     <div class="instructions">
       <p>🖱️ Drag objects to move them in real-time</p>
       <p>🔄 Right-click + drag to rotate camera</p>
-      <p>� Scroll to zoom in/out</p>
+      <p>🔍 Scroll to zoom in/out</p>
       <p>Objects sync instantly with all connected peers!</p>
     </div>
   </div>
+
+  <!-- Task Management Section -->
+  {#if availableTasks.length > 0}
+    <div class="task-section">
+      <h3>Tasks</h3>
+
+      {#if currentTask}
+        <div class="current-task">
+          <h4>{currentTask.title}</h4>
+          <div class="task-progress">
+            <p>Score: <strong>{taskScore}</strong> points</p>
+            <p>Targets: <strong>{targetsHit}/{totalTargets}</strong></p>
+            {#if taskCompleted}
+              <p class="task-complete">✅ Task Completed!</p>
+            {/if}
+          </div>
+          <button onclick={clearCurrentTask} class="danger">Clear Task</button>
+        </div>
+      {:else}
+        <div class="task-list">
+          <p>Select a task to begin:</p>
+          {#each availableTasks as task}
+            <button onclick={() => loadTask(task.id)} class="task-btn">
+              {task.title}
+            </button>
+          {/each}
+        </div>
+      {/if}
+    </div>
+  {/if}
 
   <div class="actions">
     <button onclick={addCube}>Add Cube</button>
@@ -1380,5 +1521,142 @@ button.xr-button:hover {
   font-weight: 600;
   color: white;
   text-shadow: 0 1px 2px rgba(0, 0, 0, 0.5);
+}
+
+.task-section {
+  background: #1a1a2e;
+  color: #fff;
+  padding: 1rem;
+  border-radius: 8px;
+  margin: 1rem 0;
+  border: 1px solid #4ecdc4;
+}
+
+.task-section h3 {
+  margin: 0 0 1rem 0;
+  font-size: 1.1rem;
+  color: #4ecdc4;
+}
+
+.current-task {
+  background: rgba(78, 205, 196, 0.1);
+  padding: 1rem;
+  border-radius: 4px;
+  border: 1px solid rgba(78, 205, 196, 0.3);
+}
+
+.task-progress {
+  margin: 0.5rem 0;
+}
+
+.task-complete {
+  color: #2ecc71;
+  font-weight: 500;
+}
+
+.task-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
+.task-btn {
+  padding: 0.75rem;
+  background: #3498db;
+  color: white;
+  border: none;
+  border-radius: 4px;
+  font-size: 0.9rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.2s;
+}
+
+.task-btn:hover {
+  background: #2980b9;
+  transform: translateY(-1px);
+  box-shadow: 0 2px 4px rgba(52, 152, 219, 0.3);
+}
+
+/* Task Management Styles */
+.task-section {
+  background: #1a1a2e;
+  color: #fff;
+  padding: 1rem;
+  border-radius: 8px;
+  margin: 1rem 0;
+  border: 1px solid #f39c12;
+}
+
+.task-section h3 {
+  margin: 0 0 1rem 0;
+  font-size: 1.2rem;
+  color: #f39c12;
+}
+
+.task-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+}
+
+.task-list p {
+  margin: 0 0 0.5rem 0;
+  font-size: 0.95rem;
+  color: #ecf0f1;
+}
+
+.task-btn {
+  padding: 0.75rem 1.5rem;
+  background: #3498db;
+  color: white;
+  border: none;
+  border-radius: 4px;
+  font-size: 0.95rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.2s;
+  text-align: left;
+}
+
+.task-btn:hover {
+  background: #2980b9;
+  transform: translateY(-1px);
+  box-shadow: 0 4px 8px rgba(52, 152, 219, 0.3);
+}
+
+.current-task {
+  display: flex;
+  flex-direction: column;
+  gap: 1rem;
+}
+
+.current-task h4 {
+  margin: 0;
+  font-size: 1.1rem;
+  color: #f39c12;
+}
+
+.task-progress {
+  background: rgba(243, 156, 18, 0.1);
+  padding: 1rem;
+  border-radius: 4px;
+  border: 1px solid rgba(243, 156, 18, 0.3);
+}
+
+.task-progress p {
+  margin: 0.5rem 0;
+  font-size: 0.95rem;
+}
+
+.task-progress strong {
+  color: #f39c12;
+}
+
+.task-complete {
+  color: #2ecc71;
+  font-weight: 600;
+  font-size: 1.1rem;
+  margin-top: 0.5rem;
 }
 </style>

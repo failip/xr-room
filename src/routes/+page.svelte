@@ -1,6 +1,7 @@
 <script lang="ts">
 import type { Task } from "$lib";
 import {
+  InteractionManager,
   setupXRInteractions,
   SyncedScene,
   TaskManager,
@@ -29,6 +30,7 @@ let xrSharedSpace: XRSharedSpace | null = $state(null);
 let xrStore: ReturnType<typeof createXRStore>;
 let fileShare: FileShare | null = $state(null);
 let taskManager: TaskManager | null = $state(null);
+let interactionManager: InteractionManager | null = $state(null);
 
 // Three.js variables
 let canvas: HTMLCanvasElement;
@@ -59,6 +61,10 @@ let taskScore = $state(0);
 let targetsHit = $state(0);
 let totalTargets = $state(0);
 let taskCompleted = $state(false);
+let taskAdminMode = $state(false);
+
+// Global admin mode
+let globalAdminMode = $state(false);
 
 // File sharing state
 let sharedFiles = $state<FileMetadata[]>([]);
@@ -106,6 +112,11 @@ onMount(() => {
     // Initialize synced scene
     syncedScene = new SyncedScene(scene, webrtcClient, ydoc);
 
+    // Initialize interaction manager
+    interactionManager = new InteractionManager();
+    interactionManager.setUserId(client);
+    syncedScene.setInteractionManager(interactionManager);
+
     // Set up highlight callback for XR interactions
     syncedScene.setHighlightCallback(highlightObject);
 
@@ -119,6 +130,7 @@ onMount(() => {
 
     // Initialize task manager
     taskManager = new TaskManager(scene, syncedScene);
+    interactionManager.setTaskManager(taskManager);
 
     // Set up task event listeners
     taskManager.on("task-loaded", (event) => {
@@ -131,6 +143,8 @@ onMount(() => {
           totalTargets = state.totalTargets;
           taskCompleted = state.completed;
         }
+        // Update drag controls to include the new task object
+        updateDragControls();
         console.log("Task loaded:", event.task.title);
       }
     });
@@ -168,6 +182,9 @@ onMount(() => {
       targetsHit = 0;
       totalTargets = 0;
       taskCompleted = false;
+      taskAdminMode = false;
+      // Update drag controls to remove the task object
+      updateDragControls();
     });
 
     // Load task configuration
@@ -514,10 +531,42 @@ function revealAnswers() {
 }
 
 /**
- * Handle canvas click for sphere placement
+ * Toggle admin mode for task objects
+ */
+function toggleTaskAdminMode() {
+  if (!interactionManager) return;
+
+  taskAdminMode = !taskAdminMode;
+  interactionManager.setTaskAdminMode(taskAdminMode);
+
+  // Update drag controls to include/exclude task object
+  updateDragControls();
+}
+
+/**
+ * Toggle global admin mode - enables all administrative features
+ */
+function toggleGlobalAdminMode() {
+  globalAdminMode = !globalAdminMode;
+
+  // Sync task admin mode with global admin mode
+  if (interactionManager) {
+    taskAdminMode = globalAdminMode;
+    interactionManager.setTaskAdminMode(globalAdminMode);
+    updateDragControls();
+  }
+
+  console.log(`Global admin mode: ${globalAdminMode ? "ON" : "OFF"}`);
+}
+
+/**
+ * Handle canvas click for sphere placement (desktop mode only)
  */
 function handleCanvasClick(event: MouseEvent) {
   if (!taskManager || !taskManager.getCurrentTask()) return;
+
+  // Only place spheres when admin mode is ON (task or global)
+  if (!taskAdminMode && !globalAdminMode) return;
 
   // Don't place spheres if drag controls are active (dragging objects)
   if (dragControls && dragControls.enabled) {
@@ -770,8 +819,12 @@ function initDragControls() {
  * Update DragControls with current draggable objects
  */
 function updateDragControls() {
-  // Get all draggable objects from synced scene
-  const draggableObjects = syncedScene.getObjects();
+  // Get all draggable objects from synced scene, filtered by interaction manager
+  let draggableObjects = syncedScene.getObjects();
+
+  if (interactionManager) {
+    draggableObjects = interactionManager.getDraggableObjects(draggableObjects);
+  }
 
   // Dispose existing drag controls
   if (dragControls) {
@@ -1097,6 +1150,24 @@ function updateXRTracking() {
 <main>
   <h1>WebRTC + Yjs + Three.js Collaborative Scene</h1>
 
+  <!-- Global Admin Mode Toggle -->
+  <div class="global-admin-section">
+    <button
+      onclick={toggleGlobalAdminMode}
+      class:admin-active={globalAdminMode}
+      class="global-admin-btn"
+    >
+      {globalAdminMode
+        ? "🔓 GLOBAL ADMIN MODE: ON"
+        : "🔒 Global Admin Mode: OFF"}
+    </button>
+    {#if globalAdminMode}
+      <p class="admin-warning">
+        ⚠️ Admin mode enabled - full access to all features
+      </p>
+    {/if}
+  </div>
+
   <div class="scene-info">
     <p>
       Objects in scene: {objectCount}
@@ -1222,10 +1293,25 @@ function updateXRTracking() {
             {/if}
           </div>
           <div class="task-actions">
-            <button onclick={revealAnswers} class="xr-button"
+            <button
+              onclick={toggleTaskAdminMode}
+              class:xr-button={taskAdminMode}
+              disabled={globalAdminMode}
+            >
+              {taskAdminMode || globalAdminMode
+                ? "🔓 Admin Mode ON"
+                : "🔒 Admin Mode OFF"}
+            </button>
+            <button
+              onclick={revealAnswers}
+              class="xr-button"
+              disabled={!globalAdminMode && !taskAdminMode}
               >Reveal Answers</button
             >
-            <button onclick={clearCurrentTask} class="danger">Clear Task</button
+            <button
+              onclick={clearCurrentTask}
+              class="danger"
+              disabled={!globalAdminMode}>Clear Task</button
             >
           </div>
         </div>
@@ -1243,9 +1329,11 @@ function updateXRTracking() {
   {/if}
 
   <div class="actions">
-    <button onclick={addCube}>Add Cube</button>
-    <button onclick={addSphere}>Add Sphere</button>
-    <button onclick={clearScene} class="danger">Clear Scene</button>
+    <button onclick={addCube} disabled={!globalAdminMode}>Add Cube</button>
+    <button onclick={addSphere} disabled={!globalAdminMode}>Add Sphere</button>
+    <button onclick={clearScene} class="danger" disabled={!globalAdminMode}
+      >Clear Scene</button
+    >
     <button onclick={syncAll}>Force Sync All</button>
     {#if isXRSupported && !isInXR}
       <button onclick={enterAR} class="xr-button">Enter AR</button>
@@ -1270,14 +1358,14 @@ function updateXRTracking() {
     <button
       onclick={triggerFileUpload}
       class="file-upload-btn"
-      disabled={uploadingFile}
+      disabled={uploadingFile || !globalAdminMode}
     >
       {uploadingFile ? "📤 Uploading..." : "📤 Share File"}
     </button>
     <button
       onclick={triggerGltfUpload}
       class="gltf-upload-btn"
-      disabled={uploadingGltf}
+      disabled={uploadingGltf || !globalAdminMode}
     >
       {uploadingGltf ? "🎨 Uploading Model..." : "🎨 Upload 3D Model"}
     </button>
@@ -1452,6 +1540,13 @@ button:active {
   transform: translateY(0);
 }
 
+button:disabled {
+  background: #95a5a6;
+  cursor: not-allowed;
+  transform: none;
+  opacity: 0.6;
+}
+
 button.danger {
   background: #dc3545;
 }
@@ -1468,6 +1563,63 @@ button.xr-button {
 button.xr-button:hover {
   background: #8e44ad;
   box-shadow: 0 4px 8px rgba(155, 89, 182, 0.3);
+}
+
+/* Global Admin Mode Styles */
+.global-admin-section {
+  background: linear-gradient(135deg, #c0392b 0%, #8e44ad 100%);
+  padding: 1rem;
+  border-radius: 8px;
+  margin: 1rem 0;
+  border: 2px solid #e74c3c;
+  box-shadow: 0 4px 12px rgba(231, 76, 60, 0.4);
+}
+
+.global-admin-btn {
+  width: 100%;
+  padding: 1rem 1.5rem;
+  background: rgba(255, 255, 255, 0.15);
+  color: white;
+  border: 2px solid rgba(255, 255, 255, 0.3);
+  border-radius: 6px;
+  font-size: 1.1rem;
+  font-weight: 700;
+  cursor: pointer;
+  transition: all 0.3s;
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+}
+
+.global-admin-btn:hover {
+  background: rgba(255, 255, 255, 0.25);
+  border-color: rgba(255, 255, 255, 0.5);
+  transform: translateY(-2px);
+  box-shadow: 0 6px 16px rgba(0, 0, 0, 0.3);
+}
+
+.global-admin-btn.admin-active {
+  background: rgba(46, 204, 113, 0.3);
+  border-color: #2ecc71;
+  animation: pulse 2s infinite;
+}
+
+@keyframes pulse {
+  0%,
+  100% {
+    box-shadow: 0 0 20px rgba(46, 204, 113, 0.4);
+  }
+  50% {
+    box-shadow: 0 0 30px rgba(46, 204, 113, 0.7);
+  }
+}
+
+.admin-warning {
+  margin: 0.75rem 0 0 0;
+  color: #f1c40f;
+  font-weight: 600;
+  font-size: 0.95rem;
+  text-align: center;
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.3);
 }
 
 .file-actions {

@@ -4,7 +4,7 @@ export { WebRTCClient } from './messaging/webrtc-client';
 export { WebRTCYjsProvider } from './messaging/webrtc-yjs-provider';
 export { SyncedScene } from './scene/synced-scene';
 export { UserTracking } from './scene/user-tracking';
-export { enableXRInteractions, setupXRInteractions } from './scene/interactions';
+export { enableXRInteractions, setupXRInteractions, InteractionManager } from './scene/interactions';
 export { XRSharedSpace } from './scene/xr-shared-space';
 export { FileShare } from './file-sharing/file-share';
 export { TaskManager } from './tasks/task-manager';

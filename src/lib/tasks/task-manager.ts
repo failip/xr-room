@@ -93,9 +93,6 @@ export class TaskManager {
   // Yjs observer
   private yjsObserver: ((event: Y.YMapEvent<any>) => void) | null = null;
 
-  // Admin/debug mode for visualizing targets
-  private adminMode: boolean = false;
-
   constructor(scene: THREE.Scene, syncedScene: SyncedScene) {
     this.scene = scene;
     this.syncedScene = syncedScene;
@@ -333,9 +330,35 @@ export class TaskManager {
       completed: false,
     };
 
-    // Create a new task root object
-    this.currentTaskObject = new THREE.Group();
-    this.scene.add(this.currentTaskObject);
+    // Create a new task root object as a synced object
+    // Check if it already exists in the synced scene first
+    const existingTaskObject = this.syncedScene.getObjects().find(obj =>
+      this.syncedScene.isTaskObject(obj) &&
+      this.syncedScene.getTaskData(obj)?.taskId === taskId
+    );
+
+    if (existingTaskObject) {
+      // Use existing synced task object
+      this.currentTaskObject = existingTaskObject as THREE.Group;
+      console.log('Using existing synced task object');
+    } else {
+      // Create new synced task object
+      const taskObject = await this.syncedScene.createObject({
+        type: 'task',
+        position: new THREE.Vector3(0, 0, 0),
+        taskData: {
+          taskId: task.id,
+          taskConfigUrl: '', // Could be set if needed
+          targetsHit: [],
+          score: 0,
+          completed: false,
+          totalTargets: task.targets.length,
+          answerRevealed: false,
+        }
+      });
+      this.currentTaskObject = taskObject as THREE.Group;
+      console.log('Created new synced task object');
+    }
 
     // Load surfaces (terrain, etc.)
     await this.loadSurfaces();
@@ -461,8 +484,10 @@ export class TaskManager {
       }
       this.signs.clear();
 
-      // Remove task object from scene
-      this.scene.remove(this.currentTaskObject);
+      // Remove task object from synced scene (this will also remove from scene)
+      if (this.syncedScene.isTaskObject(this.currentTaskObject)) {
+        this.syncedScene.removeObject(this.currentTaskObject);
+      }
     }
 
     // Remove user sphere (local only, not synced)
@@ -529,20 +554,20 @@ export class TaskManager {
         const gltf = await this.gltfLoader.loadAsync(surface.file);
         const object = gltf.scene;
 
-        object.traverse((child) => {
-          if ((child as THREE.Mesh).isMesh) {
-            const mesh = child as THREE.Mesh;
-            if (Array.isArray(mesh.material)) {
-              mesh.material.forEach(mat => {
-                if ('wireframe' in mat) {
-                  (mat as any).wireframe = true;
-                }
-              });
-            } else if ('wireframe' in mesh.material) {
-              (mesh.material as any).wireframe = true;
-            }
-          }
-        });
+        // object.traverse((child) => {
+        //   if ((child as THREE.Mesh).isMesh) {
+        //     const mesh = child as THREE.Mesh;
+        //     if (Array.isArray(mesh.material)) {
+        //       mesh.material.forEach(mat => {
+        //         if ('wireframe' in mat) {
+        //           (mat as any).wireframe = true;
+        //         }
+        //       });
+        //     } else if ('wireframe' in mesh.material) {
+        //       (mesh.material as any).wireframe = true;
+        //     }
+        //   }
+        // });
 
 
         this.surfaces.set(surface.id, object);
@@ -670,8 +695,8 @@ export class TaskManager {
     (targetObject as any).targetData = target;
     (targetObject as any).isTarget = true;
 
-    // Set visibility based on admin mode
-    targetObject.visible = this.adminMode;
+    // Targets start hidden - visibility is controlled by InteractionManager
+    targetObject.visible = false;
 
     return targetObject;
   }
@@ -933,27 +958,6 @@ export class TaskManager {
   }
 
   /**
-   * Toggle admin/debug mode to show/hide targets
-   */
-  setAdminMode(enabled: boolean): void {
-    this.adminMode = enabled;
-
-    // Update visibility of all existing targets
-    for (const target of this.targets.values()) {
-      target.visible = enabled;
-    }
-
-    console.log(`Admin mode ${enabled ? 'enabled' : 'disabled'}: targets are now ${enabled ? 'visible' : 'hidden'}`);
-  }
-
-  /**
-   * Check if admin mode is enabled
-   */
-  isAdminMode(): boolean {
-    return this.adminMode;
-  }
-
-  /**
    * Raycast from camera/controller to find a surface intersection
    * Returns the intersection point, or null if no intersection
    */
@@ -993,6 +997,13 @@ export class TaskManager {
    */
   getCurrentTask(): Task | null {
     return this.currentTask;
+  }
+
+  /**
+   * Get the current task root object
+   */
+  getCurrentTaskObject(): THREE.Group | null {
+    return this.currentTaskObject;
   }
 
   /**

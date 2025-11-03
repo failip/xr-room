@@ -2,7 +2,7 @@ import * as THREE from 'three';
 import * as Y from 'yjs';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import type { WebRTCClient } from '../messaging/webrtc-client';
-import { enableXRInteractions } from './interactions';
+import { enableXRInteractions, InteractionManager } from './interactions';
 import { MeshoptDecoder } from 'three/examples/jsm/libs/meshopt_decoder.module.js';
 
 /**
@@ -83,6 +83,7 @@ export class SyncedScene {
   private realtimeMessageHandler: ((message: any, from: string, username: string) => void) | null = null;
   private yjsObserver: (() => void) | null = null;
   private onHighlightCallback?: (object: THREE.Object3D | null) => void;
+  private interactionManager?: InteractionManager;
 
   // Track latest timestamp per object per peer for realtime updates
   private latestTimestamps = new Map<string, Map<string, number>>();
@@ -108,6 +109,14 @@ export class SyncedScene {
    */
   setHighlightCallback(callback: (object: THREE.Object3D | null) => void): void {
     this.onHighlightCallback = callback;
+  }
+
+  /**
+   * Set the interaction manager
+   */
+  setInteractionManager(manager: InteractionManager): void {
+    this.interactionManager = manager;
+    manager.setSyncedScene(this);
   }
 
   /**
@@ -239,7 +248,10 @@ export class SyncedScene {
     this.scene.add(object);
 
     // Enable XR interactions automatically
-    enableXRInteractions(object, this, this.onHighlightCallback);
+    enableXRInteractions(object, this, {
+      onHighlight: this.onHighlightCallback,
+      interactionManager: this.interactionManager,
+    });
 
     // Sync to all peers (transactional)
     this.syncAll();
@@ -398,7 +410,10 @@ export class SyncedScene {
         this.scene.add(object);
 
         // Enable XR interactions for synced objects
-        enableXRInteractions(object, this, this.onHighlightCallback);
+        enableXRInteractions(object, this, {
+          onHighlight: this.onHighlightCallback,
+          interactionManager: this.interactionManager,
+        });
       } else {
         // Update existing object
         object.position.set(data.position.x, data.position.y, data.position.z);

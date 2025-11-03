@@ -80,8 +80,8 @@ export class TaskManager {
   private targets = new Map<string, THREE.Object3D>();
   private signs = new Map<string, THREE.Object3D>();
 
-  // User sphere placements (local only, not synced)
-  private userSpheres = new Map<string, UserSphere>();
+  // User sphere placement (local only, not synced) - only track current user's sphere
+  private currentUserSphere: UserSphere | null = null;
 
   // Event listeners
   private eventListeners = new Map<string, Array<(event: TaskEvent) => void>>();
@@ -105,6 +105,7 @@ export class TaskManager {
     this.ytaskMap = this.ydoc.getMap('taskState');
 
     this.setupYjsListener();
+    this.setupAnswerSpheresListener();
   }
 
   /**
@@ -185,6 +186,54 @@ export class TaskManager {
   }
 
   /**
+   * Set up listener for answer spheres
+   */
+  private setupAnswerSpheresListener(): void {
+    const answerSpheresMap = this.ydoc.getMap('answerSpheres');
+
+    answerSpheresMap.observe(() => {
+      // Render all answer spheres for the current task
+      if (!this.currentTask || !this.currentTaskObject) return;
+
+      // Clear existing answer sphere visuals
+      const spheresToRemove: THREE.Object3D[] = [];
+      this.currentTaskObject.children.forEach(child => {
+        if ((child as any).isAnswerSphere) {
+          spheresToRemove.push(child);
+        }
+      });
+      spheresToRemove.forEach(sphere => {
+        this.currentTaskObject!.remove(sphere);
+      });
+
+      // Add all answer spheres from the map
+      answerSpheresMap.forEach((sphereData: any, sphereId: string) => {
+        if (sphereData.taskId === this.currentTask!.id) {
+          const geometry = new THREE.SphereGeometry(0.1, 32, 32);
+          const material = new THREE.MeshStandardMaterial({
+            color: sphereData.color,
+            metalness: 0.3,
+            roughness: 0.7,
+            emissive: sphereData.color,
+            emissiveIntensity: 0.5,
+          });
+          const sphere = new THREE.Mesh(geometry, material);
+          sphere.position.set(
+            sphereData.position.x,
+            sphereData.position.y,
+            sphereData.position.z
+          );
+          (sphere as any).isAnswerSphere = true;
+          (sphere as any).sphereId = sphereId;
+          (sphere as any).userId = sphereData.userId;
+
+          this.currentTaskObject!.add(sphere);
+        }
+      });
+    });
+  }
+
+  /**
    * Handle updates to shared task state from Yjs
    */
   private async handleSharedStateUpdate(sharedState: SharedTaskState): Promise<void> {
@@ -195,10 +244,32 @@ export class TaskManager {
     }
 
     // Check if answer revealed state changed
-    const currentSharedState = this.getSharedState();
-
     if (sharedState.answerRevealed) {
-      this.updateAllSphereColors();
+      // Add current user's sphere to answer spheres map
+      if (this.currentUserSphere) {
+        const sphereId = `answer_sphere_${this.currentUserSphere.userId}_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
+        const color = this.currentUserSphere.isCorrect ? 0x00ff00 : 0xff0000;
+
+        // Store sphere data in the answer spheres map
+        this.ydoc.transact(() => {
+          const answerSpheresMap = this.ydoc.getMap('answerSpheres');
+          answerSpheresMap.set(sphereId, {
+            userId: this.currentUserSphere!.userId,
+            position: {
+              x: this.currentUserSphere!.position.x,
+              y: this.currentUserSphere!.position.y,
+              z: this.currentUserSphere!.position.z
+            },
+            isCorrect: this.currentUserSphere!.isCorrect,
+            color: color,
+            taskId: this.currentTask!.id
+          });
+        });
+
+        // Remove local sphere
+        this.scene.remove(this.currentUserSphere.sphere);
+        this.currentUserSphere = null;
+      }
 
       // Show visual feedback on all hit targets
       if (this.localTaskState) {
@@ -394,11 +465,27 @@ export class TaskManager {
       this.scene.remove(this.currentTaskObject);
     }
 
-    // Remove user spheres (these are in the main scene, not task object)
-    for (const userSphere of this.userSpheres.values()) {
-      this.scene.remove(userSphere.sphere);
+    // Remove user sphere (local only, not synced)
+    if (this.currentUserSphere) {
+      this.scene.remove(this.currentUserSphere.sphere);
+      this.currentUserSphere = null;
     }
-    this.userSpheres.clear();
+
+    // Clear answer spheres for this task from Yjs
+    if (this.currentTask) {
+      this.ydoc.transact(() => {
+        const answerSpheresMap = this.ydoc.getMap('answerSpheres');
+        const spheresToDelete: string[] = [];
+        answerSpheresMap.forEach((sphereData: any, sphereId: string) => {
+          if (sphereData.taskId === this.currentTask!.id) {
+            spheresToDelete.push(sphereId);
+          }
+        });
+        spheresToDelete.forEach(sphereId => {
+          answerSpheresMap.delete(sphereId);
+        });
+      });
+    }
 
     this.currentTaskObject = null;
     this.currentTask = null;
@@ -445,7 +532,15 @@ export class TaskManager {
         object.traverse((child) => {
           if ((child as THREE.Mesh).isMesh) {
             const mesh = child as THREE.Mesh;
-            mesh.material.wireframe = true;
+            if (Array.isArray(mesh.material)) {
+              mesh.material.forEach(mat => {
+                if ('wireframe' in mat) {
+                  (mat as any).wireframe = true;
+                }
+              });
+            } else if ('wireframe' in mesh.material) {
+              (mesh.material as any).wireframe = true;
+            }
           }
         });
 
@@ -660,7 +755,7 @@ export class TaskManager {
 
   /**
    * Place a sphere at a position (typically from a click/raycast on the surface)
-   * Each user can only place one sphere at a time
+   * Each user tracks only their own sphere locally
    */
   placeSphere(userId: string, position: THREE.Vector3): void {
     if (!this.currentTask || !this.localTaskState) return;
@@ -672,10 +767,9 @@ export class TaskManager {
     }
 
     // Remove existing sphere for this user
-    const existingSphere = this.userSpheres.get(userId);
-    if (existingSphere) {
-      this.scene.remove(existingSphere.sphere);
-      this.userSpheres.delete(userId);
+    if (this.currentUserSphere) {
+      this.scene.remove(this.currentUserSphere.sphere);
+      this.currentUserSphere = null;
     }
 
     // Find closest target and calculate distance
@@ -729,7 +823,7 @@ export class TaskManager {
       isCorrect,
     };
 
-    this.userSpheres.set(userId, userSphere);
+    this.currentUserSphere = userSphere;
     this.scene.add(sphere);
 
     // If correct, mark target as hit locally (don't sync)
@@ -785,8 +879,31 @@ export class TaskManager {
     // Update shared state in Yjs (this will sync to all clients)
     this.updateSharedState({ answerRevealed: true });
 
-    // Update local spheres immediately
-    this.updateAllSphereColors();
+    // Add current user's sphere to answer spheres map
+    if (this.currentUserSphere) {
+      const sphereId = `answer_sphere_${this.currentUserSphere.userId}_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
+      const color = this.currentUserSphere.isCorrect ? 0x00ff00 : 0xff0000;
+
+      // Store sphere data in the answer spheres map
+      this.ydoc.transact(() => {
+        const answerSpheresMap = this.ydoc.getMap('answerSpheres');
+        answerSpheresMap.set(sphereId, {
+          userId: this.currentUserSphere!.userId,
+          position: {
+            x: this.currentUserSphere!.position.x,
+            y: this.currentUserSphere!.position.y,
+            z: this.currentUserSphere!.position.z
+          },
+          isCorrect: this.currentUserSphere!.isCorrect,
+          color: color,
+          taskId: this.currentTask!.id
+        });
+      });
+
+      // Remove local sphere
+      this.scene.remove(this.currentUserSphere.sphere);
+      this.currentUserSphere = null;
+    }
 
     // Show visual feedback on all hit targets
     if (this.localTaskState) {
@@ -805,32 +922,6 @@ export class TaskManager {
     });
 
     console.log('Answers revealed for task:', this.currentTask.id);
-  }
-
-  /**
-   * Update all sphere colors based on answer revealed state
-   */
-  private updateAllSphereColors(): void {
-    const sharedState = this.getSharedState();
-    const answerRevealed = sharedState?.answerRevealed ?? false;
-
-    for (const [userId, userSphere] of this.userSpheres) {
-      const material = (userSphere.sphere as THREE.Mesh).material as THREE.MeshStandardMaterial;
-
-      if (answerRevealed) {
-        // Show correct/incorrect colors
-        const color = userSphere.isCorrect ? 0x00ff00 : 0xff0000;
-        material.color.setHex(color);
-        material.emissive.setHex(color);
-        material.emissiveIntensity = 0.5;
-      } else {
-        // Show user's color
-        const userColor = this.getUserColor(userId);
-        material.color.setHex(userColor);
-        material.emissive.setHex(userColor);
-        material.emissiveIntensity = 0.2;
-      }
-    }
   }
 
   /**

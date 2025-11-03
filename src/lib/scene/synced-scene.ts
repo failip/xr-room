@@ -17,6 +17,14 @@ export interface SyncedObjectData {
   color?: number;
   metadata?: Record<string, any>;
   gltfFileId?: string; // Reference to a shared GLTF file
+  taskData?: {
+    taskId: string;
+    taskConfigUrl?: string;
+    targetsHit: string[];
+    score: number;
+    completed: boolean;
+    totalTargets: number;
+  };
 }
 
 /**
@@ -35,7 +43,7 @@ interface RealtimeTransformMessage {
  * Options for creating a synced object
  */
 export interface SyncedObjectOptions {
-  type?: 'cube' | 'sphere' | 'cylinder' | 'gltf';
+  type?: 'cube' | 'sphere' | 'cylinder' | 'gltf' | 'task';
   position?: THREE.Vector3;
   rotation?: THREE.Euler;
   scale?: THREE.Vector3;
@@ -43,6 +51,14 @@ export interface SyncedObjectOptions {
   metadata?: Record<string, any>;
   gltfFileId?: string; // Reference to a shared GLTF file
   gltfBlob?: Blob; // Optional blob for immediate GLTF loading
+  taskData?: {
+    taskId: string;
+    taskConfigUrl?: string;
+    targetsHit: string[];
+    score: number;
+    completed: boolean;
+    totalTargets: number;
+  };
 }
 
 /**
@@ -135,8 +151,25 @@ export class SyncedScene {
 
     let object: THREE.Object3D;
 
+    // Handle task objects (empty group that will be populated by TaskManager)
+    if (options.type === 'task') {
+      const group = new THREE.Group();
+
+      // Set transform
+      if (options.position) group.position.copy(options.position);
+      if (options.rotation) group.rotation.copy(options.rotation);
+      if (options.scale) group.scale.copy(options.scale);
+
+      // Store metadata
+      (group as any).syncId = id;
+      (group as any).syncType = 'task';
+      (group as any).isTask = true;
+      (group as any).taskData = options.taskData;
+
+      object = group;
+    }
     // Handle GLTF objects
-    if (options.type === 'gltf' && (options.gltfFileId || options.gltfBlob)) {
+    else if (options.type === 'gltf' && (options.gltfFileId || options.gltfBlob)) {
       const group = new THREE.Group();
 
       // Set transform
@@ -193,6 +226,7 @@ export class SyncedScene {
       color: options.color ?? 0x4ecdc4,
       metadata: options.metadata,
       gltfFileId: options.gltfFileId,
+      taskData: options.taskData,
     };
 
     // Store locally
@@ -377,6 +411,22 @@ export class SyncedScene {
    * Create a Three.js object from synced data
    */
   private createObjectFromData(data: SyncedObjectData): THREE.Object3D {
+    if (data.type === 'task') {
+      // Create a group for task object
+      const group = new THREE.Group();
+      group.position.set(data.position.x, data.position.y, data.position.z);
+      group.rotation.set(data.rotation.x, data.rotation.y, data.rotation.z);
+      group.scale.set(data.scale.x, data.scale.y, data.scale.z);
+
+      (group as any).syncId = data.id;
+      (group as any).syncType = 'task';
+      (group as any).isTask = true;
+      (group as any).taskData = data.taskData;
+      (group as any).needsTaskLoad = true;
+
+      return group;
+    }
+
     if (data.type === 'gltf' && data.gltfFileId) {
       // Create a group for GLTF object
       const group = new THREE.Group();
@@ -542,6 +592,38 @@ export class SyncedScene {
    */
   getGltfFileId(object: THREE.Object3D): string | undefined {
     return (object as any).gltfFileId;
+  }
+
+  /**
+   * Check if object is a task object
+   */
+  isTaskObject(object: THREE.Object3D): boolean {
+    return (object as any).isTask === true;
+  }
+
+  /**
+   * Get task data for an object
+   */
+  getTaskData(object: THREE.Object3D): SyncedObjectData['taskData'] | undefined {
+    return (object as any).taskData;
+  }
+
+  /**
+   * Update task data for a task object
+   */
+  updateTaskData(object: THREE.Object3D, taskData: SyncedObjectData['taskData']): void {
+    const id = (object as any).syncId;
+    if (!id || !this.isTaskObject(object)) return;
+
+    // Update local metadata
+    (object as any).taskData = taskData;
+
+    // Update synced data
+    const data = this.objectData.get(id);
+    if (data) {
+      data.taskData = taskData;
+      this.syncAll();
+    }
   }
 
   /**

@@ -50,14 +50,13 @@ export class TaskManager {
   private scene: THREE.Scene;
   private syncedScene: SyncedScene;
   private gltfLoader = new GLTFLoader().setMeshoptDecoder(MeshoptDecoder);
-  private ydoc: Y.Doc;
-  private ytaskMap: Y.Map<any>;
 
   private config: TaskConfig | null = null;
+  private currentTaskObject: THREE.Group | null = null;
   private currentTask: Task | null = null;
   private taskState: TaskState | null = null;
 
-  // Scene objects
+  // Scene objects (stored as children of the task root object)
   private surfaces = new Map<string, THREE.Object3D>();
   private assets = new Map<string, THREE.Group>();
   private targets = new Map<string, THREE.Object3D>();
@@ -73,68 +72,72 @@ export class TaskManager {
   private raycaster = new THREE.Raycaster();
   private hitRadius = 1.0; // Default hit detection radius for targets
 
-  // Yjs observer
-  private yjsObserver: (() => void) | null = null;
-
-  constructor(scene: THREE.Scene, syncedScene: SyncedScene, ydoc: Y.Doc) {
+  constructor(scene: THREE.Scene, syncedScene: SyncedScene) {
     this.scene = scene;
     this.syncedScene = syncedScene;
-    this.ydoc = ydoc;
-    this.ytaskMap = ydoc.getMap('taskState');
 
-    this.setupYjsListener();
+    this.setupSyncedSceneListener();
   }
 
   /**
-   * Set up Yjs listener for task state changes
+   * Set up listener for synced scene changes to detect task objects
    */
-  private setupYjsListener(): void {
-    this.yjsObserver = () => {
-      const syncedTaskId = this.ytaskMap.get('currentTaskId');
-      const syncedTaskState = this.ytaskMap.get('taskState');
+  private setupSyncedSceneListener(): void {
+    // Poll for task objects periodically
+    const checkInterval = setInterval(() => {
+      const objects = this.syncedScene.getObjects();
 
-      // If task is cleared remotely, clear it locally
-      if (!syncedTaskId && this.currentTask) {
-        console.log('Task cleared by remote client');
-        this.clearTaskInternal();
-        this.emit({ type: 'task-cleared' });
-        return;
+      for (const obj of objects) {
+        if (this.syncedScene.isTaskObject(obj)) {
+          const taskData = this.syncedScene.getTaskData(obj);
+          const taskGroup = obj as THREE.Group;
+
+          // Check if this is a new task or updated task
+          if (!this.currentTaskObject || (this.currentTaskObject as any).syncId !== (taskGroup as any).syncId) {
+            // New task detected
+            if ((taskGroup as any).needsTaskLoad && taskData) {
+              this.loadTaskFromSyncedObject(taskGroup, taskData);
+            }
+          } else if (taskData && this.taskState) {
+            // Existing task - check for state updates
+            const newTargetsHit = new Set(taskData.targetsHit);
+            if (newTargetsHit.size !== this.taskState.targetsHit.size ||
+              taskData.score !== this.taskState.score) {
+              this.updateTaskStateFromSync(taskData);
+            }
+          }
+        }
       }
 
-      // If a task is loaded remotely, sync it locally
-      if (syncedTaskId && syncedTaskId !== this.currentTask?.id) {
-        this.loadTaskFromSync(syncedTaskId, syncedTaskState);
-        return;
+      // Check if task was removed
+      if (this.currentTaskObject) {
+        const stillExists = objects.some(obj =>
+          (obj as any).syncId === (this.currentTaskObject as any).syncId
+        );
+        if (!stillExists) {
+          console.log('Task removed by remote client');
+          this.clearTaskInternal();
+          this.emit({ type: 'task-cleared' });
+        }
       }
+    }, 500); // Check every 500ms
 
-      // Update task state if it changed
-      if (syncedTaskState && this.taskState && syncedTaskId === this.currentTask?.id) {
-        this.updateTaskStateFromSync(syncedTaskState);
-      }
-    };
-
-    this.ytaskMap.observe(this.yjsObserver);
-
-    // Load existing task if any
-    const existingTaskId = this.ytaskMap.get('currentTaskId');
-    if (existingTaskId) {
-      const existingTaskState = this.ytaskMap.get('taskState');
-      this.loadTaskFromSync(existingTaskId, existingTaskState);
-    }
+    // Clean up on destroy
+    (this as any)._syncCheckInterval = checkInterval;
   }
 
   /**
-   * Load a task based on synced data
+   * Load a task from a synced task object
    */
-  private async loadTaskFromSync(taskId: string, syncedState?: any): Promise<void> {
+  private async loadTaskFromSyncedObject(taskGroup: THREE.Group, taskData: any): Promise<void> {
     try {
-      await this.loadTask(taskId, true); // Don't re-sync when loading from sync
+      await this.loadTask(taskData.taskId, true, taskGroup);
 
-      // Apply synced state if provided
-      if (syncedState && this.taskState) {
-        this.taskState.targetsHit = new Set(syncedState.targetsHit || []);
-        this.taskState.score = syncedState.score || 0;
-        this.taskState.completed = syncedState.completed || false;
+      // Apply synced state
+      if (this.taskState) {
+        this.taskState.targetsHit = new Set(taskData.targetsHit || []);
+        this.taskState.score = taskData.score || 0;
+        this.taskState.completed = taskData.completed || false;
 
         // Update visual state of targets
         for (const targetId of this.taskState.targetsHit) {
@@ -145,7 +148,7 @@ export class TaskManager {
         }
       }
     } catch (error) {
-      console.error(`Failed to load synced task ${taskId}:`, error);
+      console.error(`Failed to load synced task ${taskData.taskId}:`, error);
     }
   }
 
@@ -204,26 +207,23 @@ export class TaskManager {
   }
 
   /**
-   * Sync current task state to all clients
+   * Sync current task state to all clients via synced scene
    */
   private syncTaskState(): void {
-    if (!this.currentTask || !this.taskState) {
-      this.ydoc.transact(() => {
-        this.ytaskMap.set('currentTaskId', null);
-        this.ytaskMap.set('taskState', null);
-      });
+    if (!this.currentTaskObject || !this.currentTask || !this.taskState) {
       return;
     }
 
-    this.ydoc.transact(() => {
-      this.ytaskMap.set('currentTaskId', this.currentTask!.id);
-      this.ytaskMap.set('taskState', {
-        targetsHit: Array.from(this.taskState!.targetsHit),
-        score: this.taskState!.score,
-        completed: this.taskState!.completed,
-        totalTargets: this.taskState!.totalTargets,
-      });
-    });
+    // Update the task data on the synced object
+    const taskData = {
+      taskId: this.currentTask.id,
+      targetsHit: Array.from(this.taskState.targetsHit),
+      score: this.taskState.score,
+      completed: this.taskState.completed,
+      totalTargets: this.taskState.totalTargets,
+    };
+
+    this.syncedScene.updateTaskData(this.currentTaskObject, taskData);
   }
 
   /**
@@ -294,30 +294,34 @@ export class TaskManager {
    * Clear the current task from the scene (internal, doesn't sync or emit events)
    */
   private clearTaskInternal(): void {
-    // Remove surfaces
-    for (const surface of this.surfaces.values()) {
-      this.scene.remove(surface);
-    }
-    this.surfaces.clear();
+    // Remove all children from task object
+    if (this.currentTaskObject) {
+      // Remove surfaces
+      for (const surface of this.surfaces.values()) {
+        this.currentTaskObject.remove(surface);
+      }
+      this.surfaces.clear();
 
-    // Remove targets
-    for (const target of this.targets.values()) {
-      this.scene.remove(target);
-    }
-    this.targets.clear();
+      // Remove targets
+      for (const target of this.targets.values()) {
+        this.currentTaskObject.remove(target);
+      }
+      this.targets.clear();
 
-    // Remove signs
-    for (const sign of this.signs.values()) {
-      this.scene.remove(sign);
-    }
-    this.signs.clear();
+      // Remove signs
+      for (const sign of this.signs.values()) {
+        this.currentTaskObject.remove(sign);
+      }
+      this.signs.clear();
 
-    // Remove user spheres
-    for (const userSphere of this.userSpheres.values()) {
-      this.scene.remove(userSphere.sphere);
+      // Remove user spheres (these are in the main scene, not task object)
+      for (const userSphere of this.userSpheres.values()) {
+        this.scene.remove(userSphere.sphere);
+      }
+      this.userSpheres.clear();
     }
-    this.userSpheres.clear();
 
+    this.currentTaskObject = null;
     this.currentTask = null;
     this.taskState = null;
   }
@@ -325,7 +329,7 @@ export class TaskManager {
   /**
    * Load and set up a specific task
    */
-  async loadTask(taskId: string, fromSync: boolean = false): Promise<void> {
+  async loadTask(taskId: string, fromSync: boolean = false, existingTaskObject?: THREE.Group): Promise<void> {
     if (!this.config) {
       throw new Error('No configuration loaded. Call loadConfig() first.');
     }
@@ -347,6 +351,27 @@ export class TaskManager {
       score: 0,
       completed: false,
     };
+
+    // Create or use existing synced task object
+    if (existingTaskObject) {
+      this.currentTaskObject = existingTaskObject;
+      (existingTaskObject as any).needsTaskLoad = false;
+    } else {
+      // Create a new synced task object
+      const taskObject = await this.syncedScene.createObject({
+        type: 'task',
+        position: new THREE.Vector3(0, 0, 0),
+        taskData: {
+          taskId: task.id,
+          targetsHit: [],
+          score: 0,
+          completed: false,
+          totalTargets: task.targets.length,
+        },
+      });
+
+      this.currentTaskObject = taskObject as THREE.Group;
+    }
 
     // Load surfaces (terrain, etc.)
     await this.loadSurfaces();
@@ -372,7 +397,7 @@ export class TaskManager {
    * Load all surfaces defined in the configuration
    */
   private async loadSurfaces(): Promise<void> {
-    if (!this.config) return;
+    if (!this.config || !this.currentTaskObject) return;
 
     for (const surface of this.config.surfaces) {
       try {
@@ -380,7 +405,7 @@ export class TaskManager {
         const object = gltf.scene;
 
         this.surfaces.set(surface.id, object);
-        this.scene.add(object);
+        this.currentTaskObject.add(object);
 
         console.log(`Loaded surface: ${surface.id}`);
       } catch (error) {
@@ -393,6 +418,8 @@ export class TaskManager {
    * Create a sign/text display for the task
    */
   private createSign(task: Task): void {
+    if (!this.currentTaskObject) return;
+
     const sign = task.sign;
 
     // Create a container to hold the panel (similar to fullscreen in example)
@@ -449,18 +476,20 @@ export class TaskManager {
 
     // Store reference
     this.signs.set(task.id, container);
-    this.scene.add(container);
+    this.currentTaskObject.add(container);
   }
 
   /**
    * Create all targets for the task
    */
   private createTargets(task: Task): void {
+    if (!this.currentTaskObject) return;
+
     for (const target of task.targets) {
       const targetObject = this.createTarget(target);
       if (targetObject) {
         this.targets.set(target.id, targetObject);
-        this.scene.add(targetObject);
+        this.currentTaskObject.add(targetObject);
       }
     }
   }
@@ -775,8 +804,10 @@ export class TaskManager {
   clearTask(): void {
     this.clearTaskInternal();
 
-    // Sync cleared state to all clients
-    this.syncTaskState();
+    // Remove the synced task object from the scene
+    if (this.currentTaskObject) {
+      this.syncedScene.removeObject(this.currentTaskObject);
+    }
 
     this.emit({ type: 'task-cleared' });
   }
@@ -839,10 +870,10 @@ export class TaskManager {
    * Clean up resources
    */
   destroy(): void {
-    // Remove Yjs observer
-    if (this.yjsObserver) {
-      this.ytaskMap.unobserve(this.yjsObserver);
-      this.yjsObserver = null;
+    // Clear the interval timer
+    if ((this as any)._syncCheckInterval) {
+      clearInterval((this as any)._syncCheckInterval);
+      (this as any)._syncCheckInterval = null;
     }
 
     this.clearTask();

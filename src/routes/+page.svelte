@@ -118,7 +118,7 @@ onMount(() => {
     });
 
     // Initialize task manager
-    taskManager = new TaskManager(scene, syncedScene, ydoc);
+    taskManager = new TaskManager(scene, syncedScene);
 
     // Set up task event listeners
     taskManager.on("task-loaded", (event) => {

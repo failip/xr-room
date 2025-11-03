@@ -24,6 +24,7 @@ export interface SyncedObjectData {
     score: number;
     completed: boolean;
     totalTargets: number;
+    answerRevealed?: boolean;
   };
 }
 
@@ -58,6 +59,7 @@ export interface SyncedObjectOptions {
     score: number;
     completed: boolean;
     totalTargets: number;
+    answerRevealed?: boolean;
   };
 }
 

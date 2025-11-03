@@ -1,24 +1,24 @@
 <script lang="ts">
+import type { Task } from "$lib";
 import {
+  setupXRInteractions,
+  SyncedScene,
+  TaskManager,
+  UserTracking,
   WebRTCClient,
   WebRTCYjsProvider,
-  SyncedScene,
-  UserTracking,
   XRSharedSpace,
-  setupXRInteractions,
-  TaskManager,
 } from "$lib";
-import type { Task, TaskEvent } from "$lib";
-import { FileShare } from "$lib/file-sharing/file-share";
 import type { FileMetadata } from "$lib/file-sharing/file-share";
-import { onMount, onDestroy } from "svelte";
-import * as Y from "yjs";
-import * as THREE from "three";
-import { createXRStore } from "@pmndrs/xr";
-import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
-import { DragControls } from "three/examples/jsm/controls/DragControls.js";
-import { reversePainterSortStable } from "@pmndrs/uikit";
+import { FileShare } from "$lib/file-sharing/file-share";
 import { forwardHtmlEvents } from "@pmndrs/pointer-events";
+import { reversePainterSortStable } from "@pmndrs/uikit";
+import { createXRStore } from "@pmndrs/xr";
+import { onDestroy, onMount } from "svelte";
+import * as THREE from "three";
+import { DragControls } from "three/examples/jsm/controls/DragControls.js";
+import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
+import * as Y from "yjs";
 
 let webrtcClient: WebRTCClient;
 let yjsProvider: WebRTCYjsProvider;
@@ -506,6 +506,14 @@ function clearCurrentTask() {
 }
 
 /**
+ * Reveal the answers for the current task
+ */
+function revealAnswers() {
+  if (!taskManager) return;
+  taskManager.revealAnswers();
+}
+
+/**
  * Handle canvas click for sphere placement
  */
 function handleCanvasClick(event: MouseEvent) {
@@ -587,12 +595,9 @@ function handleXRSelect(event: any) {
 }
 
 function checkTargetHit(position: THREE.Vector3) {
-  // Legacy method - kept for compatibility but no longer used
-  if (!taskManager) return;
-  const hit = taskManager.checkHit(position);
-  if (hit) {
-    console.log(`Hit target: ${hit.label}`);
-  }
+  // Legacy method - no longer used, kept for backwards compatibility
+  // Now using placeSphere() instead which handles hit detection internally
+  console.log("checkTargetHit is deprecated - use placeSphere() instead");
 }
 
 function clearScene() {
@@ -1216,7 +1221,13 @@ function updateXRTracking() {
               <p class="task-complete">✅ Task Completed!</p>
             {/if}
           </div>
-          <button onclick={clearCurrentTask} class="danger">Clear Task</button>
+          <div class="task-actions">
+            <button onclick={revealAnswers} class="xr-button"
+              >Reveal Answers</button
+            >
+            <button onclick={clearCurrentTask} class="danger">Clear Task</button
+            >
+          </div>
         </div>
       {:else}
         <div class="task-list">
@@ -1784,5 +1795,16 @@ button.xr-button:hover {
   font-weight: 600;
   font-size: 1.1rem;
   margin-top: 0.5rem;
+}
+
+.task-actions {
+  display: flex;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+}
+
+.task-actions button {
+  flex: 1;
+  min-width: 150px;
 }
 </style>

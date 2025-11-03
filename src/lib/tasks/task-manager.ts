@@ -14,10 +14,17 @@ import type {
 } from './task';
 
 /**
- * Task state tracking
+ * Shared task state (synced via Yjs)
  */
-interface TaskState {
+interface SharedTaskState {
   taskId: string;
+  answerRevealed: boolean;
+}
+
+/**
+ * Local task state (client-side only, not synced)
+ */
+interface LocalTaskState {
   targetsHit: Set<string>;
   totalTargets: number;
   score: number;
@@ -41,7 +48,16 @@ export type TaskEvent =
   | { type: 'task-loaded'; task: Task }
   | { type: 'sphere-placed'; userId: string; position: THREE.Vector3; isCorrect: boolean; closestTarget?: Target; distance?: number }
   | { type: 'task-completed'; taskId: string; score: number }
-  | { type: 'task-cleared' };
+  | { type: 'task-cleared' }
+  | { type: 'answers-revealed'; taskId: string };
+
+/**
+ * Combined task state for API compatibility
+ */
+export interface TaskState extends LocalTaskState {
+  taskId: string;
+  answerRevealed: boolean;
+}
 
 /**
  * TaskManager manages loading and tracking task configurations
@@ -49,12 +65,14 @@ export type TaskEvent =
 export class TaskManager {
   private scene: THREE.Scene;
   private syncedScene: SyncedScene;
+  private ydoc: Y.Doc;
+  private ytaskMap: Y.Map<any>;
   private gltfLoader = new GLTFLoader().setMeshoptDecoder(MeshoptDecoder);
 
   private config: TaskConfig | null = null;
   private currentTaskObject: THREE.Group | null = null;
   private currentTask: Task | null = null;
-  private taskState: TaskState | null = null;
+  private localTaskState: LocalTaskState | null = null;
 
   // Scene objects (stored as children of the task root object)
   private surfaces = new Map<string, THREE.Object3D>();
@@ -62,7 +80,7 @@ export class TaskManager {
   private targets = new Map<string, THREE.Object3D>();
   private signs = new Map<string, THREE.Object3D>();
 
-  // User sphere placements
+  // User sphere placements (local only, not synced)
   private userSpheres = new Map<string, UserSphere>();
 
   // Event listeners
@@ -72,117 +90,195 @@ export class TaskManager {
   private raycaster = new THREE.Raycaster();
   private hitRadius = 1.0; // Default hit detection radius for targets
 
+  // Yjs observer
+  private yjsObserver: ((event: Y.YMapEvent<any>) => void) | null = null;
+
+  // Admin/debug mode for visualizing targets
+  private adminMode: boolean = false;
+
   constructor(scene: THREE.Scene, syncedScene: SyncedScene) {
     this.scene = scene;
     this.syncedScene = syncedScene;
 
-    this.setupSyncedSceneListener();
+    // Access ydoc from syncedScene
+    this.ydoc = (syncedScene as any).ydoc;
+    this.ytaskMap = this.ydoc.getMap('taskState');
+
+    this.setupYjsListener();
   }
 
   /**
-   * Set up listener for synced scene changes to detect task objects
+   * Get user color (consistent hash-based color generation)
    */
-  private setupSyncedSceneListener(): void {
-    // Poll for task objects periodically
-    const checkInterval = setInterval(() => {
-      const objects = this.syncedScene.getObjects();
+  private getUserColor(userId: string): number {
+    // Simple hash function to generate consistent colors
+    let hash = 0;
+    for (let i = 0; i < userId.length; i++) {
+      hash = userId.charCodeAt(i) + ((hash << 5) - hash);
+    }
 
-      for (const obj of objects) {
-        if (this.syncedScene.isTaskObject(obj)) {
-          const taskData = this.syncedScene.getTaskData(obj);
-          const taskGroup = obj as THREE.Group;
+    // Generate a vibrant color (avoiding too dark or too light)
+    const hue = Math.abs(hash % 360);
+    const saturation = 70 + (Math.abs(hash >> 8) % 30); // 70-100%
+    const lightness = 50 + (Math.abs(hash >> 16) % 20); // 50-70%
 
-          // Check if this is a new task or updated task
-          if (!this.currentTaskObject || (this.currentTaskObject as any).syncId !== (taskGroup as any).syncId) {
-            // New task detected
-            if ((taskGroup as any).needsTaskLoad && taskData) {
-              this.loadTaskFromSyncedObject(taskGroup, taskData);
-            }
-          } else if (taskData && this.taskState) {
-            // Existing task - check for state updates
-            const newTargetsHit = new Set(taskData.targetsHit);
-            if (newTargetsHit.size !== this.taskState.targetsHit.size ||
-              taskData.score !== this.taskState.score) {
-              this.updateTaskStateFromSync(taskData);
-            }
-          }
-        }
-      }
-
-      // Check if task was removed
-      if (this.currentTaskObject) {
-        const stillExists = objects.some(obj =>
-          (obj as any).syncId === (this.currentTaskObject as any).syncId
-        );
-        if (!stillExists) {
-          console.log('Task removed by remote client');
-          this.clearTaskInternal();
-          this.emit({ type: 'task-cleared' });
-        }
-      }
-    }, 500); // Check every 500ms
-
-    // Clean up on destroy
-    (this as any)._syncCheckInterval = checkInterval;
+    return this.hslToHex(hue, saturation, lightness);
   }
 
   /**
-   * Load a task from a synced task object
+   * Convert HSL to hex color
    */
-  private async loadTaskFromSyncedObject(taskGroup: THREE.Group, taskData: any): Promise<void> {
-    try {
-      await this.loadTask(taskData.taskId, true, taskGroup);
+  private hslToHex(h: number, s: number, l: number): number {
+    s /= 100;
+    l /= 100;
 
-      // Apply synced state
-      if (this.taskState) {
-        this.taskState.targetsHit = new Set(taskData.targetsHit || []);
-        this.taskState.score = taskData.score || 0;
-        this.taskState.completed = taskData.completed || false;
+    const c = (1 - Math.abs(2 * l - 1)) * s;
+    const x = c * (1 - Math.abs((h / 60) % 2 - 1));
+    const m = l - c / 2;
+    let r = 0, g = 0, b = 0;
 
-        // Update visual state of targets
-        for (const targetId of this.taskState.targetsHit) {
+    if (0 <= h && h < 60) {
+      r = c; g = x; b = 0;
+    } else if (60 <= h && h < 120) {
+      r = x; g = c; b = 0;
+    } else if (120 <= h && h < 180) {
+      r = 0; g = c; b = x;
+    } else if (180 <= h && h < 240) {
+      r = 0; g = x; b = c;
+    } else if (240 <= h && h < 300) {
+      r = x; g = 0; b = c;
+    } else if (300 <= h && h < 360) {
+      r = c; g = 0; b = x;
+    }
+
+    const rHex = Math.round((r + m) * 255);
+    const gHex = Math.round((g + m) * 255);
+    const bHex = Math.round((b + m) * 255);
+
+    return (rHex << 16) | (gHex << 8) | bHex;
+  }
+
+  /**
+   * Set up Yjs listener for shared task state changes
+   */
+  private setupYjsListener(): void {
+    this.yjsObserver = (event: Y.YMapEvent<any>) => {
+      const sharedState = this.ytaskMap.get('current');
+
+      if (sharedState) {
+        this.handleSharedStateUpdate(sharedState);
+      } else if (this.currentTask) {
+        // Task was cleared
+        console.log('Task cleared by remote client');
+        this.clearTaskInternal();
+        this.emit({ type: 'task-cleared' });
+      }
+    };
+
+    this.ytaskMap.observe(this.yjsObserver);
+
+    // Initialize from existing data
+    const existingState = this.ytaskMap.get('current');
+    if (existingState) {
+      this.handleSharedStateUpdate(existingState);
+    }
+  }
+
+  /**
+   * Handle updates to shared task state from Yjs
+   */
+  private async handleSharedStateUpdate(sharedState: SharedTaskState): Promise<void> {
+    // If this is a new task, load it
+    if (!this.currentTask || this.currentTask.id !== sharedState.taskId) {
+      console.log('Loading task from shared state:', sharedState.taskId);
+      await this.loadTaskInternal(sharedState.taskId);
+    }
+
+    // Check if answer revealed state changed
+    const currentSharedState = this.getSharedState();
+
+    if (sharedState.answerRevealed) {
+      this.updateAllSphereColors();
+
+      // Show visual feedback on all hit targets
+      if (this.localTaskState) {
+        for (const targetId of this.localTaskState.targetsHit) {
           const targetObject = this.targets.get(targetId);
           if (targetObject) {
             this.applyTargetHitVisuals(targetObject);
           }
         }
       }
-    } catch (error) {
-      console.error(`Failed to load synced task ${taskData.taskId}:`, error);
+
+      // Emit event
+      this.emit({
+        type: 'answers-revealed',
+        taskId: sharedState.taskId,
+      });
     }
   }
 
   /**
-   * Update local task state from synced data
+   * Get the current shared state from Yjs
    */
-  private updateTaskStateFromSync(syncedState: any): void {
-    if (!this.taskState) return;
+  private getSharedState(): SharedTaskState | null {
+    return this.ytaskMap.get('current') || null;
+  }
 
-    const newTargetsHit = new Set<string>(syncedState.targetsHit || []);
-    const oldSize = this.taskState.targetsHit.size;
-
-    this.taskState.targetsHit = newTargetsHit;
-    this.taskState.score = syncedState.score || 0;
-    this.taskState.completed = syncedState.completed || false;
-
-    // Update visuals for newly hit targets
-    if (newTargetsHit.size > oldSize) {
-      for (const targetId of newTargetsHit) {
-        const targetObject = this.targets.get(targetId);
-        if (targetObject) {
-          this.applyTargetHitVisuals(targetObject);
-        }
+  /**
+   * Update shared state in Yjs
+   */
+  private updateSharedState(updates: Partial<SharedTaskState>): void {
+    this.ydoc.transact(() => {
+      const current = this.getSharedState();
+      if (current) {
+        this.ytaskMap.set('current', { ...current, ...updates });
       }
+    });
+  }
+
+  /**
+   * Load a task internally (called from Yjs sync or local load)
+   */
+  private async loadTaskInternal(taskId: string): Promise<void> {
+    if (!this.config) {
+      throw new Error('No configuration loaded. Call loadConfig() first.');
     }
 
-    // Check if task was just completed
-    if (this.taskState.completed && newTargetsHit.size === this.taskState.totalTargets) {
-      this.emit({
-        type: 'task-completed',
-        taskId: this.taskState.taskId,
-        score: this.taskState.score
-      });
+    // Find the task
+    const task = this.config.tasks.find(t => t.id === taskId);
+    if (!task) {
+      throw new Error(`Task not found: ${taskId}`);
     }
+
+    // Clear previous task
+    this.clearTaskInternal();
+
+    this.currentTask = task;
+    this.localTaskState = {
+      targetsHit: new Set(),
+      totalTargets: task.targets.length,
+      score: 0,
+      completed: false,
+    };
+
+    // Create a new task root object
+    this.currentTaskObject = new THREE.Group();
+    this.scene.add(this.currentTaskObject);
+
+    // Load surfaces (terrain, etc.)
+    await this.loadSurfaces();
+
+    // Create sign
+    this.createSign(task);
+
+    // Create targets
+    this.createTargets(task);
+
+    // Emit event
+    this.emit({ type: 'task-loaded', task });
+
+    console.log(`Task loaded: ${task.title}`);
   }
 
   /**
@@ -204,26 +300,6 @@ export class TaskManager {
         }
       }
     });
-  }
-
-  /**
-   * Sync current task state to all clients via synced scene
-   */
-  private syncTaskState(): void {
-    if (!this.currentTaskObject || !this.currentTask || !this.taskState) {
-      return;
-    }
-
-    // Update the task data on the synced object
-    const taskData = {
-      taskId: this.currentTask.id,
-      targetsHit: Array.from(this.taskState.targetsHit),
-      score: this.taskState.score,
-      completed: this.taskState.completed,
-      totalTargets: this.taskState.totalTargets,
-    };
-
-    this.syncedScene.updateTaskData(this.currentTaskObject, taskData);
   }
 
   /**
@@ -314,22 +390,25 @@ export class TaskManager {
       }
       this.signs.clear();
 
-      // Remove user spheres (these are in the main scene, not task object)
-      for (const userSphere of this.userSpheres.values()) {
-        this.scene.remove(userSphere.sphere);
-      }
-      this.userSpheres.clear();
+      // Remove task object from scene
+      this.scene.remove(this.currentTaskObject);
     }
+
+    // Remove user spheres (these are in the main scene, not task object)
+    for (const userSphere of this.userSpheres.values()) {
+      this.scene.remove(userSphere.sphere);
+    }
+    this.userSpheres.clear();
 
     this.currentTaskObject = null;
     this.currentTask = null;
-    this.taskState = null;
+    this.localTaskState = null;
   }
 
   /**
    * Load and set up a specific task
    */
-  async loadTask(taskId: string, fromSync: boolean = false, existingTaskObject?: THREE.Group): Promise<void> {
+  async loadTask(taskId: string): Promise<void> {
     if (!this.config) {
       throw new Error('No configuration loaded. Call loadConfig() first.');
     }
@@ -340,57 +419,16 @@ export class TaskManager {
       throw new Error(`Task not found: ${taskId}`);
     }
 
-    // Clear previous task (don't sync here, we'll sync after loading)
-    this.clearTaskInternal();
+    // Load the task internally
+    await this.loadTaskInternal(taskId);
 
-    this.currentTask = task;
-    this.taskState = {
-      taskId: task.id,
-      targetsHit: new Set(),
-      totalTargets: task.targets.length,
-      score: 0,
-      completed: false,
-    };
-
-    // Create or use existing synced task object
-    if (existingTaskObject) {
-      this.currentTaskObject = existingTaskObject;
-      (existingTaskObject as any).needsTaskLoad = false;
-    } else {
-      // Create a new synced task object
-      const taskObject = await this.syncedScene.createObject({
-        type: 'task',
-        position: new THREE.Vector3(0, 0, 0),
-        taskData: {
-          taskId: task.id,
-          targetsHit: [],
-          score: 0,
-          completed: false,
-          totalTargets: task.targets.length,
-        },
+    // Update shared state in Yjs (this will sync to all clients)
+    this.ydoc.transact(() => {
+      this.ytaskMap.set('current', {
+        taskId: task.id,
+        answerRevealed: false,
       });
-
-      this.currentTaskObject = taskObject as THREE.Group;
-    }
-
-    // Load surfaces (terrain, etc.)
-    await this.loadSurfaces();
-
-    // Create sign
-    this.createSign(task);
-
-    // Create targets
-    this.createTargets(task);
-
-    // Emit event
-    this.emit({ type: 'task-loaded', task });
-
-    // Sync to all clients (only if not loading from sync)
-    if (!fromSync) {
-      this.syncTaskState();
-    }
-
-    console.log(`Task loaded: ${task.title}`);
+    });
   }
 
   /**
@@ -403,6 +441,14 @@ export class TaskManager {
       try {
         const gltf = await this.gltfLoader.loadAsync(surface.file);
         const object = gltf.scene;
+
+        object.traverse((child) => {
+          if ((child as THREE.Mesh).isMesh) {
+            const mesh = child as THREE.Mesh;
+            mesh.material.wireframe = true;
+          }
+        });
+
 
         this.surfaces.set(surface.id, object);
         this.currentTaskObject.add(object);
@@ -422,13 +468,13 @@ export class TaskManager {
 
     const sign = task.sign;
 
-    // Create a container to hold the panel (similar to fullscreen in example)
+    // Create a container to hold the panel
     const container = new Container({
       alignItems: 'center',
       justifyContent: 'center',
     });
 
-    // Create a Panel for the sign (similar to root in example)
+    // Create a Panel for the sign
     const panel = new Panel({
       padding: 32,
       alignItems: 'center',
@@ -471,7 +517,7 @@ export class TaskManager {
     }
 
     // Scale appropriately for the sign width
-    const scale = sign.width; // 400 is a reasonable base size for the panel
+    const scale = sign.width;
     container.scale.setScalar(scale);
 
     // Store reference
@@ -528,6 +574,9 @@ export class TaskManager {
     (targetObject as any).targetId = target.id;
     (targetObject as any).targetData = target;
     (targetObject as any).isTarget = true;
+
+    // Set visibility based on admin mode
+    targetObject.visible = this.adminMode;
 
     return targetObject;
   }
@@ -613,8 +662,14 @@ export class TaskManager {
    * Place a sphere at a position (typically from a click/raycast on the surface)
    * Each user can only place one sphere at a time
    */
-  placeSphere(userId: string, position: THREE.Vector3, camera?: THREE.Camera): void {
-    if (!this.currentTask || !this.taskState) return;
+  placeSphere(userId: string, position: THREE.Vector3): void {
+    if (!this.currentTask || !this.localTaskState) return;
+
+    // Prevent sphere placement if answers are already revealed
+    if (this.isAnswerRevealed()) {
+      console.log('Cannot place sphere: answers have been revealed');
+      return;
+    }
 
     // Remove existing sphere for this user
     const existingSphere = this.userSpheres.get(userId);
@@ -639,14 +694,29 @@ export class TaskManager {
     const hitRadius = closestTarget?.radius ?? this.hitRadius;
     const isCorrect = closestDistance <= hitRadius;
 
-    // Create the sphere
+    // Get user's color
+    const userColor = this.getUserColor(userId);
+
+    // Get shared state to check if answers are revealed
+    const sharedState = this.getSharedState();
+    const answerRevealed = sharedState?.answerRevealed ?? false;
+
+    // Create the sphere with user's color if answer not revealed, otherwise show correct/incorrect
+    const sphereColor = answerRevealed
+      ? (isCorrect ? 0x00ff00 : 0xff0000)
+      : userColor;
+
+    const emissiveColor = answerRevealed
+      ? (isCorrect ? 0x00ff00 : 0xff0000)
+      : userColor;
+
     const geometry = new THREE.SphereGeometry(0.1, 32, 32);
     const material = new THREE.MeshStandardMaterial({
-      color: isCorrect ? 0x00ff00 : 0xff0000, // Green if correct, red if not
+      color: sphereColor,
       metalness: 0.3,
       roughness: 0.7,
-      emissive: isCorrect ? 0x00ff00 : 0xff0000,
-      emissiveIntensity: 0.5,
+      emissive: emissiveColor,
+      emissiveIntensity: answerRevealed ? 0.5 : 0.2,
     });
     const sphere = new THREE.Mesh(geometry, material);
     sphere.position.copy(position);
@@ -662,31 +732,30 @@ export class TaskManager {
     this.userSpheres.set(userId, userSphere);
     this.scene.add(sphere);
 
-    // If correct, mark target as hit
+    // If correct, mark target as hit locally (don't sync)
     if (isCorrect && closestTarget) {
       const targetId = this.findTargetIdByData(closestTarget);
-      if (targetId && !this.taskState.targetsHit.has(targetId)) {
-        this.taskState.targetsHit.add(targetId);
-        this.taskState.score += closestTarget.points;
+      if (targetId && !this.localTaskState.targetsHit.has(targetId)) {
+        this.localTaskState.targetsHit.add(targetId);
+        this.localTaskState.score += closestTarget.points;
 
-        // Apply visual feedback to target
-        const targetObject = this.targets.get(targetId);
-        if (targetObject) {
-          this.applyTargetHitVisuals(targetObject);
+        // Apply visual feedback to target only if answer is revealed
+        if (answerRevealed) {
+          const targetObject = this.targets.get(targetId);
+          if (targetObject) {
+            this.applyTargetHitVisuals(targetObject);
+          }
         }
 
         // Check if task is completed
-        if (this.taskState.targetsHit.size === this.taskState.totalTargets) {
-          this.taskState.completed = true;
+        if (this.localTaskState.targetsHit.size === this.localTaskState.totalTargets) {
+          this.localTaskState.completed = true;
           this.emit({
             type: 'task-completed',
-            taskId: this.taskState.taskId,
-            score: this.taskState.score
+            taskId: this.currentTask.id,
+            score: this.localTaskState.score
           });
         }
-
-        // Sync task state
-        this.syncTaskState();
       }
     }
 
@@ -704,6 +773,93 @@ export class TaskManager {
       `Sphere placed by ${userId}: ${isCorrect ? 'CORRECT' : 'INCORRECT'} ` +
       `(distance: ${closestDistance.toFixed(2)}m from target)`
     );
+  }
+
+  /**
+   * Reveal the answers by changing all sphere colors to show correct/incorrect
+   * Only the task admin should call this
+   */
+  revealAnswers(): void {
+    if (!this.currentTask) return;
+
+    // Update shared state in Yjs (this will sync to all clients)
+    this.updateSharedState({ answerRevealed: true });
+
+    // Update local spheres immediately
+    this.updateAllSphereColors();
+
+    // Show visual feedback on all hit targets
+    if (this.localTaskState) {
+      for (const targetId of this.localTaskState.targetsHit) {
+        const targetObject = this.targets.get(targetId);
+        if (targetObject) {
+          this.applyTargetHitVisuals(targetObject);
+        }
+      }
+    }
+
+    // Emit event
+    this.emit({
+      type: 'answers-revealed',
+      taskId: this.currentTask.id,
+    });
+
+    console.log('Answers revealed for task:', this.currentTask.id);
+  }
+
+  /**
+   * Update all sphere colors based on answer revealed state
+   */
+  private updateAllSphereColors(): void {
+    const sharedState = this.getSharedState();
+    const answerRevealed = sharedState?.answerRevealed ?? false;
+
+    for (const [userId, userSphere] of this.userSpheres) {
+      const material = (userSphere.sphere as THREE.Mesh).material as THREE.MeshStandardMaterial;
+
+      if (answerRevealed) {
+        // Show correct/incorrect colors
+        const color = userSphere.isCorrect ? 0x00ff00 : 0xff0000;
+        material.color.setHex(color);
+        material.emissive.setHex(color);
+        material.emissiveIntensity = 0.5;
+      } else {
+        // Show user's color
+        const userColor = this.getUserColor(userId);
+        material.color.setHex(userColor);
+        material.emissive.setHex(userColor);
+        material.emissiveIntensity = 0.2;
+      }
+    }
+  }
+
+  /**
+   * Check if answers are currently revealed
+   */
+  isAnswerRevealed(): boolean {
+    const sharedState = this.getSharedState();
+    return sharedState?.answerRevealed ?? false;
+  }
+
+  /**
+   * Toggle admin/debug mode to show/hide targets
+   */
+  setAdminMode(enabled: boolean): void {
+    this.adminMode = enabled;
+
+    // Update visibility of all existing targets
+    for (const target of this.targets.values()) {
+      target.visible = enabled;
+    }
+
+    console.log(`Admin mode ${enabled ? 'enabled' : 'disabled'}: targets are now ${enabled ? 'visible' : 'hidden'}`);
+  }
+
+  /**
+   * Check if admin mode is enabled
+   */
+  isAdminMode(): boolean {
+    return this.adminMode;
   }
 
   /**
@@ -742,60 +898,28 @@ export class TaskManager {
   }
 
   /**
-   * Check if a position hits a target (legacy method, kept for compatibility)
-   * @deprecated Use placeSphere() instead
+   * Get the current task
    */
-  checkHit(position: THREE.Vector3): Target | null {
-    if (!this.currentTask || !this.taskState) return null;
-
-    for (const [targetId, targetObject] of this.targets) {
-      // Skip already hit targets
-      if (this.taskState.targetsHit.has(targetId)) continue;
-
-      const distance = position.distanceTo(targetObject.position);
-      const targetData = (targetObject as any).targetData as Target;
-      const hitRadius = targetData.radius ?? this.hitRadius;
-
-      if (distance <= hitRadius) {
-        this.handleTargetHit(targetId, targetData);
-        return targetData;
-      }
-    }
-
-    return null;
+  getCurrentTask(): Task | null {
+    return this.currentTask;
   }
 
   /**
-   * Handle a target being hit (legacy method)
-   * @deprecated Handled internally by placeSphere()
+   * Get the current task state (combines local and shared state)
    */
-  private handleTargetHit(targetId: string, target: Target): void {
-    if (!this.taskState) return;
+  getTaskState(): TaskState | null {
+    if (!this.localTaskState || !this.currentTask) return null;
 
-    // Mark as hit
-    this.taskState.targetsHit.add(targetId);
-    this.taskState.score += target.points;
+    const sharedState = this.getSharedState();
 
-    // Visual feedback - change color or hide
-    const targetObject = this.targets.get(targetId);
-    if (targetObject) {
-      this.applyTargetHitVisuals(targetObject);
-    }
-
-    // Check if task is completed
-    if (this.taskState.targetsHit.size === this.taskState.totalTargets) {
-      this.taskState.completed = true;
-      this.emit({
-        type: 'task-completed',
-        taskId: this.taskState.taskId,
-        score: this.taskState.score
-      });
-    }
-
-    // Sync to all clients
-    this.syncTaskState();
-
-    console.log(`Target hit: ${target.label} (+${target.points} points)`);
+    return {
+      taskId: this.currentTask.id,
+      targetsHit: this.localTaskState.targetsHit,
+      totalTargets: this.localTaskState.totalTargets,
+      score: this.localTaskState.score,
+      completed: this.localTaskState.completed,
+      answerRevealed: sharedState?.answerRevealed ?? false,
+    };
   }
 
   /**
@@ -804,26 +928,12 @@ export class TaskManager {
   clearTask(): void {
     this.clearTaskInternal();
 
-    // Remove the synced task object from the scene
-    if (this.currentTaskObject) {
-      this.syncedScene.removeObject(this.currentTaskObject);
-    }
+    // Clear shared state in Yjs (this will sync to all clients)
+    this.ydoc.transact(() => {
+      this.ytaskMap.delete('current');
+    });
 
     this.emit({ type: 'task-cleared' });
-  }
-
-  /**
-   * Get current task state
-   */
-  getTaskState(): TaskState | null {
-    return this.taskState;
-  }
-
-  /**
-   * Get current task
-   */
-  getCurrentTask(): Task | null {
-    return this.currentTask;
   }
 
   /**
@@ -870,10 +980,10 @@ export class TaskManager {
    * Clean up resources
    */
   destroy(): void {
-    // Clear the interval timer
-    if ((this as any)._syncCheckInterval) {
-      clearInterval((this as any)._syncCheckInterval);
-      (this as any)._syncCheckInterval = null;
+    // Remove Yjs observer
+    if (this.yjsObserver) {
+      this.ytaskMap.unobserve(this.yjsObserver);
+      this.yjsObserver = null;
     }
 
     this.clearTask();

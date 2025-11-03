@@ -90,3 +90,15 @@ export interface TaskConfig {
   defaults: Defaults;
   tasks: Task[];
 }
+
+/**
+ * Task state that can be synced across clients
+ */
+export interface SyncedTaskState {
+  taskId: string;
+  targetsHit: string[];
+  score: number;
+  completed: boolean;
+  totalTargets: number;
+  answerRevealed: boolean;
+}

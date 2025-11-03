@@ -113,38 +113,47 @@ export class InteractionManager {
    * Returns true if the interaction should proceed, false if it should be blocked
    */
   handleInteractionStart(object: THREE.Object3D, event: any): boolean {
-    // Check if this is a task object
-    if (this.isTaskObject(object)) {
+    console.log("Interaction started on object:", object);
+
+    // Find if this object or any of its parents is a task object
+    let taskObject: THREE.Object3D | null = null;
+    let current: THREE.Object3D | null = object;
+
+    while (current) {
+      if (this.isTaskObject(current)) {
+        taskObject = current;
+        break;
+      }
+      current = current.parent;
+    }
+
+    // If this object is part of a task (either the task object itself or a child)
+    if (taskObject) {
       // If admin mode is ON, try to place a sphere instead of dragging
       if (this.taskAdminMode && this.taskManager && this.userId) {
         const currentTask = this.taskManager.getCurrentTask();
-        const taskObject = this.taskManager.getCurrentTaskObject();
-        if (currentTask && taskObject && event.point) {
-          // Get the last object parent before scene root
-          let lastParent = object;
-          while (lastParent.parent && lastParent.parent.parent) {
-            lastParent = lastParent.parent;
-          }
+        if (currentTask && event.point) {
+          // Try to place sphere at the intersection point
+          const intersectionPoint = this.taskManager.raycastToSurface(
+            event.ray?.origin || event.point,
+            event.ray?.direction || new THREE.Vector3(0, -1, 0)
+          );
 
-          // Check if we're clicking on a task-related object
-          if (lastParent === taskObject) {
-            // Try to place sphere at the intersection point
-            const intersectionPoint = this.taskManager.raycastToSurface(
-              event.ray?.origin || event.point,
-              event.ray?.direction || new THREE.Vector3(0, -1, 0)
-            );
-
-            if (intersectionPoint) {
-              this.taskManager.placeSphere(this.userId, intersectionPoint);
-              return false; // Block dragging
-            }
+          if (intersectionPoint) {
+            this.taskManager.placeSphere(this.userId, intersectionPoint);
+            return false; // Block dragging
           }
         }
       }
 
-
       // If admin mode is ON, block dragging of task objects
       if (this.taskAdminMode) {
+        return false;
+      }
+
+      // If this is a child of a task object (not the task object itself),
+      // block its interaction - only the root task object should be draggable
+      if (object !== taskObject) {
         return false;
       }
     }
@@ -214,6 +223,14 @@ export function enableXRInteractions(
   syncedScene: SyncedScene,
   options?: XRInteractionOptions | ((object: THREE.Object3D | null) => void)
 ) {
+  // Check if interactions are already enabled on this object
+  if ((object as any).__xrInteractionsEnabled) {
+    console.warn("XR interactions already enabled on object:", object);
+    return;
+  }
+  // Mark as enabled
+  (object as any).__xrInteractionsEnabled = true;
+
   // Handle backward compatibility - if options is a function, treat it as onHighlight
   let onHighlight: ((object: THREE.Object3D | null) => void) | undefined;
   let interactionManager: InteractionManager | undefined;
@@ -235,6 +252,8 @@ export function enableXRInteractions(
 
   // Handle grab start
   object.addEventListener("pointerdown", (event: any) => {
+    // Prevent event from bubbling to parent objects
+    console.log("Pointer down event:", event);
     // Check if interaction should proceed via interaction manager
     if (interactionManager && !interactionManager.handleInteractionStart(object, event)) {
       return; // Interaction blocked (e.g., sphere placement instead)
@@ -270,6 +289,7 @@ export function enableXRInteractions(
 
   // Handle drag
   object.addEventListener("pointermove", (event: any) => {
+    console.log("Pointer move event:", event);
     if (isDraggingInXR && event.point) {
       // Check for right controller input
       if (grabController && grabController.handedness === "right") {
@@ -335,6 +355,7 @@ export function enableXRInteractions(
 
       // Apply the offset to maintain relative position
       object.position.copy(event.point).add(grabOffset);
+      console.log("Updated object position:", object.scale);
       syncedScene.sendRealtimeUpdate(object);
     }
   });

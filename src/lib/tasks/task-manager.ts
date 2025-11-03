@@ -215,11 +215,16 @@ export class TaskManager {
             emissiveIntensity: 0.5,
           });
           const sphere = new THREE.Mesh(geometry, material);
-          sphere.position.set(
+
+          // Convert world position to local position within task object
+          const worldPos = new THREE.Vector3(
             sphereData.position.x,
             sphereData.position.y,
             sphereData.position.z
           );
+          const localPos = this.currentTaskObject!.worldToLocal(worldPos);
+          sphere.position.copy(localPos);
+
           (sphere as any).isAnswerSphere = true;
           (sphere as any).sphereId = sphereId;
           (sphere as any).userId = sphereData.userId;
@@ -492,7 +497,9 @@ export class TaskManager {
 
     // Remove user sphere (local only, not synced)
     if (this.currentUserSphere) {
-      this.scene.remove(this.currentUserSphere.sphere);
+      if (this.currentTaskObject) {
+        this.currentTaskObject.remove(this.currentUserSphere.sphere);
+      }
       this.currentUserSphere = null;
     }
 
@@ -609,30 +616,32 @@ export class TaskManager {
     // Add panel to container
     container.add(panel);
 
-    // Calculate position above the center of all surfaces
+    // Calculate position above the center of all surfaces (in local space)
     let centerPosition = new THREE.Vector3();
     let maxY = -Infinity;
 
     if (this.surfaces.size > 0) {
       const box = new THREE.Box3();
 
-      // Compute bounding box for all surfaces
+      // Compute bounding box for all surfaces in local space
+      // Since surfaces are already children of currentTaskObject, their positions are in local space
       for (const surface of this.surfaces.values()) {
         const surfaceBox = new THREE.Box3().setFromObject(surface);
-        box.union(surfaceBox);
+        box.expandByPoint(surfaceBox.min);
+        box.expandByPoint(surfaceBox.max);
       }
 
-      // Get center of the bounding box
+      // Get center of the bounding box (now in local space)
       box.getCenter(centerPosition);
 
-      // Get the top of the bounding box
+      // Get the top of the bounding box (now in local space)
       maxY = box.max.y;
 
-      // Position sign above the center, at the top of the GLTF object
+      // Position sign above the center, at the top of the surfaces
       const heightOffset = 2.0; // Offset above the model
       container.position.set(centerPosition.x, maxY + heightOffset, centerPosition.z);
     } else {
-      // Fallback to original positioning if no surfaces loaded yet
+      // Fallback to original positioning if no surfaces loaded yet (these are already local coords)
       container.position.set(sign.position[0] + 0.5, sign.position[1], sign.position[2]);
     }
 
@@ -793,7 +802,7 @@ export class TaskManager {
 
     // Remove existing sphere for this user
     if (this.currentUserSphere) {
-      this.scene.remove(this.currentUserSphere.sphere);
+      this.currentTaskObject!.remove(this.currentUserSphere.sphere);
       this.currentUserSphere = null;
     }
 
@@ -802,7 +811,10 @@ export class TaskManager {
     let closestDistance = Infinity;
 
     for (const [targetId, targetObject] of this.targets) {
-      const distance = position.distanceTo(targetObject.position);
+      // Get world position of target (in case task object has been moved)
+      const worldPosition = new THREE.Vector3();
+      targetObject.getWorldPosition(worldPosition);
+      const distance = position.distanceTo(worldPosition);
       if (distance < closestDistance) {
         closestDistance = distance;
         closestTarget = (targetObject as any).targetData as Target;
@@ -838,18 +850,21 @@ export class TaskManager {
       emissiveIntensity: answerRevealed ? 0.5 : 0.2,
     });
     const sphere = new THREE.Mesh(geometry, material);
-    sphere.position.copy(position);
+
+    // Convert world position to local position within task object
+    const localPosition = this.currentTaskObject!.worldToLocal(position.clone());
+    sphere.position.copy(localPosition);
 
     // Store user sphere data
     const userSphere: UserSphere = {
       userId,
       sphere,
-      position: position.clone(),
+      position: position.clone(), // Store world position for reference
       isCorrect,
     };
 
     this.currentUserSphere = userSphere;
-    this.scene.add(sphere);
+    this.currentTaskObject!.add(sphere);
 
     // If correct, mark target as hit locally (don't sync)
     if (isCorrect && closestTarget) {
@@ -926,7 +941,9 @@ export class TaskManager {
       });
 
       // Remove local sphere
-      this.scene.remove(this.currentUserSphere.sphere);
+      if (this.currentTaskObject) {
+        this.currentTaskObject.remove(this.currentUserSphere.sphere);
+      }
       this.currentUserSphere = null;
     }
 

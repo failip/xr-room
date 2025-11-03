@@ -17,7 +17,6 @@ import { reversePainterSortStable } from "@pmndrs/uikit";
 import { createXRStore } from "@pmndrs/xr";
 import { onDestroy, onMount } from "svelte";
 import * as THREE from "three";
-import { DragControls } from "three/examples/jsm/controls/DragControls.js";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import * as Y from "yjs";
 
@@ -38,7 +37,6 @@ let scene: THREE.Scene;
 let camera: THREE.PerspectiveCamera;
 let renderer: THREE.WebGLRenderer;
 let orbitControls: OrbitControls;
-let dragControls: DragControls;
 let gridHelper: THREE.GridHelper;
 let updatePointerEvents: (delta: number) => void;
 
@@ -143,8 +141,6 @@ onMount(() => {
           totalTargets = state.totalTargets;
           taskCompleted = state.completed;
         }
-        // Update drag controls to include the new task object
-        updateDragControls();
         console.log("Task loaded:", event.task.title);
       }
     });
@@ -183,8 +179,6 @@ onMount(() => {
       totalTargets = 0;
       taskCompleted = false;
       taskAdminMode = false;
-      // Update drag controls to remove the task object
-      updateDragControls();
     });
 
     // Load task configuration
@@ -253,9 +247,6 @@ onMount(() => {
       downloadProgress = new Map(downloadProgress);
     });
 
-    // Initialize DragControls after objects are created
-    initDragControls();
-
     updateObjectCount();
   });
 
@@ -272,11 +263,7 @@ onDestroy(() => {
     canvas.removeEventListener("click", handleCanvasClick);
   }
 
-  // Dispose controls first to prevent errors when cleaning up objects
-  if (dragControls) {
-    dragControls.dispose();
-    dragControls = null as any;
-  }
+  // Dispose controls
   if (orbitControls) {
     orbitControls.dispose();
   }
@@ -485,7 +472,6 @@ function addCube() {
     ),
     color: Math.floor(Math.random() * 0xffffff),
   });
-  updateDragControls();
   updateObjectCount();
 }
 
@@ -499,7 +485,6 @@ function addSphere() {
     ),
     color: Math.floor(Math.random() * 0xffffff),
   });
-  updateDragControls();
   updateObjectCount();
 }
 
@@ -538,9 +523,6 @@ function toggleTaskAdminMode() {
 
   taskAdminMode = !taskAdminMode;
   interactionManager.setTaskAdminMode(taskAdminMode);
-
-  // Update drag controls to include/exclude task object
-  updateDragControls();
 }
 
 /**
@@ -553,7 +535,6 @@ function toggleGlobalAdminMode() {
   if (interactionManager) {
     taskAdminMode = globalAdminMode;
     interactionManager.setTaskAdminMode(globalAdminMode);
-    updateDragControls();
   }
 
   console.log(`Global admin mode: ${globalAdminMode ? "ON" : "OFF"}`);
@@ -567,13 +548,6 @@ function handleCanvasClick(event: MouseEvent) {
 
   // Only place spheres when admin mode is ON (task or global)
   if (!taskAdminMode && !globalAdminMode) return;
-
-  // Don't place spheres if drag controls are active (dragging objects)
-  if (dragControls && dragControls.enabled) {
-    // Check if we're hovering over a draggable object
-    const isDragging = (dragControls as any)._selected !== null;
-    if (isDragging) return;
-  }
 
   // Calculate normalized device coordinates
   const rect = canvas.getBoundingClientRect();
@@ -650,16 +624,7 @@ function checkTargetHit(position: THREE.Vector3) {
 }
 
 function clearScene() {
-  // Dispose drag controls before clearing scene to prevent null reference errors
-  if (dragControls) {
-    dragControls.dispose();
-    dragControls = null as any;
-  }
-
   syncedScene.clear();
-
-  // Reinitialize drag controls with empty array
-  initDragControls();
   updateObjectCount();
 }
 
@@ -671,11 +636,6 @@ function syncAll() {
 
 function enterAR() {
   if (xrStore) {
-    // Disable drag controls when entering XR
-    if (dragControls) {
-      dragControls.enabled = false;
-    }
-
     xrStore
       .enterAR()
       .then(() => {
@@ -692,21 +652,12 @@ function enterAR() {
       })
       .catch((error) => {
         console.error("Failed to enter AR:", error);
-        // Re-enable drag controls if XR fails
-        if (dragControls) {
-          dragControls.enabled = true;
-        }
       });
   }
 }
 
 function enterVR() {
   if (xrStore) {
-    // Disable drag controls when entering VR
-    if (dragControls) {
-      dragControls.enabled = false;
-    }
-
     xrStore
       .enterVR()
       .then(() => {
@@ -723,10 +674,6 @@ function enterVR() {
       })
       .catch((error) => {
         console.error("Failed to enter VR:", error);
-        // Re-enable drag controls if XR fails
-        if (dragControls) {
-          dragControls.enabled = true;
-        }
       });
   }
 }
@@ -756,116 +703,6 @@ function onXRSessionEnded() {
   if (xrSharedSpace) {
     xrSharedSpace.destroy();
   }
-
-  // Re-enable drag controls
-  if (dragControls) {
-    dragControls.enabled = true;
-  }
-}
-
-/**
- * Initialize DragControls for non-XR object dragging
- */
-function initDragControls() {
-  // Get all draggable objects from synced scene
-  const draggableObjects = syncedScene.getObjects();
-
-  // Dispose existing drag controls
-  if (dragControls) {
-    dragControls.dispose();
-  }
-
-  // Only create DragControls if there are objects to drag
-  if (draggableObjects.length === 0) {
-    dragControls = null as any;
-    return;
-  }
-
-  dragControls = new DragControls(
-    draggableObjects,
-    camera,
-    renderer.domElement,
-  );
-
-  // Disable OrbitControls when dragging
-  dragControls.addEventListener("dragstart", (event) => {
-    orbitControls.enabled = false;
-    highlightObject(event.object);
-  });
-
-  dragControls.addEventListener("drag", (event) => {
-    // Send realtime updates while dragging
-    syncedScene.sendRealtimeUpdate(event.object);
-  });
-
-  dragControls.addEventListener("dragend", (event) => {
-    orbitControls.enabled = true;
-    // Send final transactional update
-    syncedScene.sendTransactionalUpdate(event.object);
-    highlightObject(null);
-  });
-
-  // Handle hover effects
-  dragControls.addEventListener("hoveron", (event) => {
-    renderer.domElement.style.cursor = "grab";
-  });
-
-  dragControls.addEventListener("hoveroff", (event) => {
-    renderer.domElement.style.cursor = "default";
-  });
-}
-
-/**
- * Update DragControls with current draggable objects
- */
-function updateDragControls() {
-  // Get all draggable objects from synced scene, filtered by interaction manager
-  let draggableObjects = syncedScene.getObjects();
-
-  if (interactionManager) {
-    draggableObjects = interactionManager.getDraggableObjects(draggableObjects);
-  }
-
-  // Dispose existing drag controls
-  if (dragControls) {
-    dragControls.dispose();
-  }
-
-  // Only create DragControls if there are objects to drag
-  if (draggableObjects.length === 0) {
-    dragControls = null as any;
-    return;
-  }
-
-  dragControls = new DragControls(
-    draggableObjects,
-    camera,
-    renderer.domElement,
-  );
-
-  // Re-attach event listeners
-  dragControls.addEventListener("dragstart", (event) => {
-    orbitControls.enabled = false;
-    highlightObject(event.object);
-  });
-
-  dragControls.addEventListener("drag", (event) => {
-    syncedScene.sendRealtimeUpdate(event.object);
-  });
-
-  dragControls.addEventListener("dragend", (event) => {
-    orbitControls.enabled = true;
-    syncedScene.sendTransactionalUpdate(event.object);
-    highlightObject(null);
-  });
-
-  dragControls.addEventListener("hoveron", (event) => {
-    renderer.domElement.style.cursor = "grab";
-  });
-
-  dragControls.addEventListener("hoveroff", (event) => {
-    renderer.domElement.style.cursor = "default";
-  });
 }
 
 /**
@@ -948,7 +785,6 @@ async function handleGltfUpload(event: Event) {
       gltfBlob: blob,
     });
 
-    updateDragControls();
     updateObjectCount();
   } catch (error) {
     console.error("Failed to upload GLTF:", error);
@@ -995,7 +831,6 @@ async function addGltfToScene(fileId: string, fileName: string) {
       gltfBlob: blob,
     });
 
-    updateDragControls();
     updateObjectCount();
   } catch (error) {
     console.error("Failed to add GLTF to scene:", error);

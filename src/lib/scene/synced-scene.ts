@@ -1,9 +1,9 @@
 import * as THREE from 'three';
-import * as Y from 'yjs';
+import { MeshoptDecoder } from 'three/examples/jsm/libs/meshopt_decoder.module.js';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
+import * as Y from 'yjs';
 import type { WebRTCClient } from '../messaging/webrtc-client';
 import { enableXRInteractions, InteractionManager } from './interactions';
-import { MeshoptDecoder } from 'three/examples/jsm/libs/meshopt_decoder.module.js';
 
 /**
  * Represents a synced object in the scene

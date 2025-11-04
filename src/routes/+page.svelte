@@ -12,6 +12,7 @@ import {
 } from "$lib";
 import type { FileMetadata } from "$lib/file-sharing/file-share";
 import { FileShare } from "$lib/file-sharing/file-share";
+import { xrInputManager } from "$lib/scene/interactions";
 import { forwardHtmlEvents } from "@pmndrs/pointer-events";
 import { reversePainterSortStable } from "@pmndrs/uikit";
 import { createXRStore } from "@pmndrs/xr";
@@ -59,10 +60,9 @@ let taskScore = $state(0);
 let targetsHit = $state(0);
 let totalTargets = $state(0);
 let taskCompleted = $state(false);
-let taskAdminMode = $state(false);
 
 // Global admin mode
-let globalAdminMode = $state(false);
+let adminMode = $state(false);
 
 // File sharing state
 let sharedFiles = $state<FileMetadata[]>([]);
@@ -113,7 +113,13 @@ onMount(() => {
     // Initialize interaction manager
     interactionManager = new InteractionManager();
     interactionManager.setUserId(client);
+    interactionManager.setOrbitControls(orbitControls);
     syncedScene.setInteractionManager(interactionManager);
+
+    // Set up admin mode change callback to sync with UI state
+    interactionManager.setAdminModeChangeCallback((enabled) => {
+      adminMode = enabled;
+    });
 
     // Set up highlight callback for XR interactions
     syncedScene.setHighlightCallback(highlightObject);
@@ -178,7 +184,6 @@ onMount(() => {
       targetsHit = 0;
       totalTargets = 0;
       taskCompleted = false;
-      taskAdminMode = false;
     });
 
     // Load task configuration
@@ -385,6 +390,7 @@ function initThreeScene() {
 }
 
 function onWindowResize() {
+  if (!canvas) return;
   camera.aspect = canvas.clientWidth / canvas.clientHeight;
   camera.updateProjectionMatrix();
   renderer.setSize(canvas.clientWidth, canvas.clientHeight);
@@ -516,38 +522,41 @@ function revealAnswers() {
 }
 
 /**
- * Toggle admin mode for task objects
+ * Set admin mode - enables all administrative features
  */
-function toggleTaskAdminMode() {
-  if (!interactionManager) return;
+function setAdminMode(enabled: boolean) {
+  adminMode = enabled;
 
-  taskAdminMode = !taskAdminMode;
-  interactionManager.setTaskAdminMode(taskAdminMode);
+  if (interactionManager) {
+    interactionManager.setAdminMode(enabled);
+  }
+
+  console.log(`Admin mode: ${adminMode ? "ON" : "OFF"}`);
 }
 
 /**
- * Toggle global admin mode - enables all administrative features
+ * Toggle admin mode - enables all administrative features
  */
-function toggleGlobalAdminMode() {
-  globalAdminMode = !globalAdminMode;
+function toggleAdminMode() {
+  adminMode = !adminMode;
 
-  // Sync task admin mode with global admin mode
   if (interactionManager) {
-    taskAdminMode = globalAdminMode;
-    interactionManager.setTaskAdminMode(globalAdminMode);
+    interactionManager.setAdminMode(adminMode);
   }
 
-  console.log(`Global admin mode: ${globalAdminMode ? "ON" : "OFF"}`);
+  console.log(`Admin mode: ${adminMode ? "ON" : "OFF"}`);
 }
 
 /**
  * Handle canvas click for sphere placement (desktop mode only)
  */
 function handleCanvasClick(event: MouseEvent) {
-  if (!taskManager || !taskManager.getCurrentTask()) return;
+  if (!taskManager || !taskManager.getCurrentTask() || !interactionManager)
+    return;
 
-  // Only place spheres when admin mode is ON (task or global)
-  if (!taskAdminMode && !globalAdminMode) return;
+  // Check if sphere placement is allowed (admin mode must be OFF for sphere placement)
+  const adminModeOn = interactionManager.isAdminMode();
+  if (adminModeOn) return; // Admin mode ON = task movable, sphere placement disabled
 
   // Calculate normalized device coordinates
   const rect = canvas.getBoundingClientRect();
@@ -645,6 +654,12 @@ function enterAR() {
         if (session && xrSharedSpace) {
           xrSharedSpace.requestSharedSpace(session, renderer);
           session.addEventListener("end", onXRSessionEnded);
+
+          // Set XR session for input manager
+          xrInputManager.setSession(session);
+
+          // Register admin mode button handlers
+          setupAdminModeHandlers();
         }
 
         // Set up XR controller listeners for sphere placement
@@ -667,6 +682,12 @@ function enterVR() {
         if (session && xrSharedSpace) {
           xrSharedSpace.requestSharedSpace(session, renderer);
           session.addEventListener("end", onXRSessionEnded);
+
+          // Set XR session for input manager
+          xrInputManager.setSession(session);
+
+          // Register admin mode button handlers
+          setupAdminModeHandlers();
         }
 
         // Set up XR controller listeners for sphere placement
@@ -691,6 +712,29 @@ function setupXRControllers() {
   controller2.addEventListener("select", handleXRSelect);
 
   console.log("XR controllers set up for sphere placement");
+}
+
+/**
+ * Set up admin mode button sequence handlers
+ */
+function setupAdminModeHandlers() {
+  if (!interactionManager) return;
+
+  // Handler for A button presses (for admin sequence)
+  const handleAPress = (event: any) => {
+    interactionManager?.handleXRButtonPress(4); // A button
+  };
+
+  // Handler for B button presses (for admin sequence)
+  const handleBPress = (event: any) => {
+    interactionManager?.handleXRButtonPress(5); // B button
+  };
+
+  // Register handlers with xrInputManager
+  xrInputManager.on("buttonpress", 4, handleAPress);
+  xrInputManager.on("buttonpress", 5, handleBPress);
+
+  console.log("Admin mode handlers registered");
 }
 
 /**
@@ -876,6 +920,9 @@ function updateXRTracking() {
   const session = renderer.xr.getSession();
   if (!session) return;
 
+  // Update XR input manager (polls controller state and emits events)
+  xrInputManager.update();
+
   // Get the XR reference space (prefer shared space if available)
   const referenceSpace =
     xrSharedSpace?.getSharedSpace() || renderer.xr.getReferenceSpace();
@@ -985,18 +1032,16 @@ function updateXRTracking() {
 <main>
   <h1>WebRTC + Yjs + Three.js Collaborative Scene</h1>
 
-  <!-- Global Admin Mode Toggle -->
+  <!-- Admin Mode Toggle -->
   <div class="global-admin-section">
     <button
-      onclick={toggleGlobalAdminMode}
-      class:admin-active={globalAdminMode}
+      onclick={toggleAdminMode}
+      class:admin-active={adminMode}
       class="global-admin-btn"
     >
-      {globalAdminMode
-        ? "🔓 GLOBAL ADMIN MODE: ON"
-        : "🔒 Global Admin Mode: OFF"}
+      {adminMode ? "🔓 ADMIN MODE: ON" : "🔒 Admin Mode: OFF"}
     </button>
-    {#if globalAdminMode}
+    {#if adminMode}
       <p class="admin-warning">
         ⚠️ Admin mode enabled - full access to all features
       </p>
@@ -1129,24 +1174,14 @@ function updateXRTracking() {
           </div>
           <div class="task-actions">
             <button
-              onclick={toggleTaskAdminMode}
-              class:xr-button={taskAdminMode}
-              disabled={globalAdminMode}
-            >
-              {taskAdminMode || globalAdminMode
-                ? "🔓 Admin Mode ON"
-                : "🔒 Admin Mode OFF"}
-            </button>
-            <button
               onclick={revealAnswers}
               class="xr-button"
-              disabled={!globalAdminMode && !taskAdminMode}
-              >Reveal Answers</button
+              disabled={!adminMode}>Reveal Answers</button
             >
             <button
               onclick={clearCurrentTask}
               class="danger"
-              disabled={!globalAdminMode}>Clear Task</button
+              disabled={!adminMode}>Clear Task</button
             >
           </div>
         </div>
@@ -1164,9 +1199,9 @@ function updateXRTracking() {
   {/if}
 
   <div class="actions">
-    <button onclick={addCube} disabled={!globalAdminMode}>Add Cube</button>
-    <button onclick={addSphere} disabled={!globalAdminMode}>Add Sphere</button>
-    <button onclick={clearScene} class="danger" disabled={!globalAdminMode}
+    <button onclick={addCube} disabled={!adminMode}>Add Cube</button>
+    <button onclick={addSphere} disabled={!adminMode}>Add Sphere</button>
+    <button onclick={clearScene} class="danger" disabled={!adminMode}
       >Clear Scene</button
     >
     <button onclick={syncAll}>Force Sync All</button>
@@ -1193,14 +1228,14 @@ function updateXRTracking() {
     <button
       onclick={triggerFileUpload}
       class="file-upload-btn"
-      disabled={uploadingFile || !globalAdminMode}
+      disabled={uploadingFile || !adminMode}
     >
       {uploadingFile ? "📤 Uploading..." : "📤 Share File"}
     </button>
     <button
       onclick={triggerGltfUpload}
       class="gltf-upload-btn"
-      disabled={uploadingGltf || !globalAdminMode}
+      disabled={uploadingGltf || !adminMode}
     >
       {uploadingGltf ? "🎨 Uploading Model..." : "🎨 Upload 3D Model"}
     </button>
@@ -1400,7 +1435,7 @@ button.xr-button:hover {
   box-shadow: 0 4px 8px rgba(155, 89, 182, 0.3);
 }
 
-/* Global Admin Mode Styles */
+/* Global Admin Mode */
 .global-admin-section {
   background: linear-gradient(135deg, #c0392b 0%, #8e44ad 100%);
   padding: 1rem;

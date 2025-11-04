@@ -2,13 +2,181 @@ import * as THREE from "three";
 import type { SyncedScene } from "./synced-scene";
 import type { TaskManager } from "../tasks/task-manager";
 
+
 /**
- * XR manipulation modes
+ * XR controller button mappings
+ * Based on Oculus Quest controller layout (xr-standard mapping)
  */
-enum XRManipulationMode {
-  ROTATE = "rotate",
-  DEPTH = "depth", // push/pull
+enum XROculusButtons {
+  TRIGGER = 0,
+  GRIP = 1,
+  A = 4,
+  B = 5,
 }
+
+enum XROculusAxes {
+  THUMBSTICK_X = 2,
+  THUMBSTICK_Y = 3,
+}
+
+/**
+ * XR button event types
+ */
+type XRButtonEvent = {
+  button: XROculusButtons;
+  controller: XRInputSource;
+  gamepad: Gamepad;
+};
+
+type XRThumbstickEvent = {
+  x: number;
+  y: number;
+  controller: XRInputSource;
+  gamepad: Gamepad;
+};
+
+type XRButtonEventHandler = (event: XRButtonEvent) => void;
+type XRThumbstickEventHandler = (event: XRThumbstickEvent) => void;
+
+/**
+ * Centralized XR Input Manager
+ * Polls controller state and emits events for button presses and thumbstick movement
+ */
+class XRInputManager {
+  private buttonStates = new Map<string, boolean>(); // Key: "controllerId-buttonIndex"
+  private eventHandlers = new Map<string, Set<XRButtonEventHandler>>();
+  private thumbstickHandlers = new Set<XRThumbstickEventHandler>();
+  private session: XRSession | null = null;
+  private readonly THUMBSTICK_DEAD_ZONE = 0.15;
+
+  /**
+   * Set the XR session to poll input from
+   */
+  setSession(session: XRSession | null): void {
+    this.session = session;
+    if (!session) {
+      this.buttonStates.clear();
+    }
+  }
+
+  /**
+   * Register a button press event handler
+   */
+  on(eventType: 'buttonpress', button: XROculusButtons, handler: XRButtonEventHandler): void {
+    const key = `buttonpress-${button}`;
+    if (!this.eventHandlers.has(key)) {
+      this.eventHandlers.set(key, new Set());
+    }
+    this.eventHandlers.get(key)!.add(handler);
+  }
+
+  /**
+   * Register a thumbstick movement handler
+   */
+  onThumbstick(handler: XRThumbstickEventHandler): void {
+    this.thumbstickHandlers.add(handler);
+  }
+
+  /**
+   * Remove an event handler
+   */
+  off(eventType: 'buttonpress', button: XROculusButtons, handler: XRButtonEventHandler): void {
+    const key = `buttonpress-${button}`;
+    this.eventHandlers.get(key)?.delete(handler);
+  }
+
+  /**
+   * Remove a thumbstick handler
+   */
+  offThumbstick(handler: XRThumbstickEventHandler): void {
+    this.thumbstickHandlers.delete(handler);
+  }
+
+  /**
+   * Update and poll controller state - call this every frame
+   */
+  update(): void {
+    if (!this.session || !this.session.inputSources) return;
+
+    for (const inputSource of this.session.inputSources) {
+      if (!inputSource.gamepad) continue;
+
+      const gamepad = inputSource.gamepad;
+      const controllerId = this.getControllerId(inputSource);
+
+      // Check all buttons
+      gamepad.buttons.forEach((button, index) => {
+        const stateKey = `${controllerId}-${index}`;
+        const wasPressed = this.buttonStates.get(stateKey) || false;
+        const isPressed = button.pressed;
+
+        // Detect button down (transition from not pressed to pressed)
+        if (isPressed && !wasPressed) {
+          this.emitButtonPress(index as XROculusButtons, inputSource, gamepad);
+        }
+
+        // Update state
+        this.buttonStates.set(stateKey, isPressed);
+      });
+
+      // Check thumbstick (only for right controller)
+      if (inputSource.handedness === 'right') {
+        const thumbstickX = gamepad.axes[XROculusAxes.THUMBSTICK_X] || 0;
+        const thumbstickY = gamepad.axes[XROculusAxes.THUMBSTICK_Y] || 0;
+
+        // Apply dead zone
+        const adjustedX = Math.abs(thumbstickX) > this.THUMBSTICK_DEAD_ZONE ? thumbstickX : 0;
+        const adjustedY = Math.abs(thumbstickY) > this.THUMBSTICK_DEAD_ZONE ? thumbstickY : 0;
+
+        // Emit thumbstick event if there's movement
+        if (adjustedX !== 0 || adjustedY !== 0) {
+          this.emitThumbstick(adjustedX, adjustedY, inputSource, gamepad);
+        }
+      }
+    }
+  }
+
+  /**
+   * Emit a button press event
+   */
+  private emitButtonPress(button: XROculusButtons, controller: XRInputSource, gamepad: Gamepad): void {
+    const key = `buttonpress-${button}`;
+    const handlers = this.eventHandlers.get(key);
+    if (handlers) {
+      const event: XRButtonEvent = { button, controller, gamepad };
+      handlers.forEach(handler => handler(event));
+    }
+  }
+
+  /**
+   * Emit a thumbstick event
+   */
+  private emitThumbstick(x: number, y: number, controller: XRInputSource, gamepad: Gamepad): void {
+    const event: XRThumbstickEvent = { x, y, controller, gamepad };
+    this.thumbstickHandlers.forEach(handler => handler(event));
+  }
+
+  /**
+   * Get a unique identifier for a controller
+   */
+  private getControllerId(inputSource: XRInputSource): string {
+    return `${inputSource.handedness}-${inputSource.targetRayMode}`;
+  }
+
+  /**
+   * Clean up
+   */
+  destroy(): void {
+    this.buttonStates.clear();
+    this.eventHandlers.clear();
+    this.thumbstickHandlers.clear();
+    this.session = null;
+  }
+}
+
+// Global XR input manager instance
+export const xrInputManager = new XRInputManager();
+
 
 /**
  * Centralized interaction manager for handling all object interactions
@@ -21,6 +189,13 @@ export class InteractionManager {
   private syncedScene?: SyncedScene;
   private targetVisibilityMap = new Map<THREE.Object3D, boolean>();
   public orbitControls?: any; // OrbitControls instance - public so interaction handlers can access
+
+  // Admin mode secret sequence state
+  private adminSequenceState: 'initial' | 'b3' | 'a4' = 'initial';
+  private adminSequenceCount = 0;
+  private lastButtonPressTime = 0;
+  private readonly SEQUENCE_TIMEOUT = 2000; // 2 seconds timeout between presses
+  private onAdminModeChange?: (enabled: boolean) => void;
 
   constructor() { }
 
@@ -82,7 +257,96 @@ export class InteractionManager {
       }
     }
 
+    // Notify callback if set
+    if (this.onAdminModeChange) {
+      this.onAdminModeChange(enabled);
+    }
+
     console.log(`Admin mode ${enabled ? 'ON' : 'OFF'}: ${enabled ? 'Task movable, sphere placement disabled' : 'Task locked, sphere placement enabled'}`);
+  }
+
+  /**
+   * Set callback for admin mode changes
+   */
+  setAdminModeChangeCallback(callback: (enabled: boolean) => void): void {
+    this.onAdminModeChange = callback;
+  }
+
+  /**
+   * Handle XR button press for admin mode sequence
+   * Secret sequence: B (3x) -> A (4x) -> B (1x)
+   */
+  handleXRButtonPress(button: XROculusButtons): void {
+    const now = Date.now();
+
+    // Check if too much time has passed since last press
+    if (now - this.lastButtonPressTime > this.SEQUENCE_TIMEOUT) {
+      // Reset sequence
+      this.adminSequenceState = 'initial';
+      this.adminSequenceCount = 0;
+    }
+
+    this.lastButtonPressTime = now;
+
+    switch (this.adminSequenceState) {
+      case 'initial':
+        // Looking for B button presses
+        if (button === XROculusButtons.B) {
+          this.adminSequenceCount++;
+          console.log(`Admin sequence: B press ${this.adminSequenceCount}/3`);
+
+          if (this.adminSequenceCount >= 3) {
+            this.adminSequenceState = 'b3';
+            this.adminSequenceCount = 0;
+            console.log('Admin sequence: First stage complete (B x3)');
+          }
+        } else {
+          // Wrong button, reset
+          this.adminSequenceCount = 0;
+        }
+        break;
+
+      case 'b3':
+        // Looking for A button presses
+        if (button === XROculusButtons.A) {
+          this.adminSequenceCount++;
+          console.log(`Admin sequence: A press ${this.adminSequenceCount}/4`);
+
+          if (this.adminSequenceCount >= 4) {
+            this.adminSequenceState = 'a4';
+            this.adminSequenceCount = 0;
+            console.log('Admin sequence: Second stage complete (A x4)');
+          }
+        } else if (button === XROculusButtons.B) {
+          // Reset if B pressed before completing A sequence
+          console.log('Admin sequence: Reset (B pressed too early)');
+          this.adminSequenceState = 'initial';
+          this.adminSequenceCount = 1; // Count this B press as first
+        } else {
+          // Wrong button, reset
+          console.log('Admin sequence: Reset (wrong button)');
+          this.adminSequenceState = 'initial';
+          this.adminSequenceCount = 0;
+        }
+        break;
+
+      case 'a4':
+        // Looking for final B button press
+        if (button === XROculusButtons.B) {
+          console.log('🔓 Admin sequence complete! Activating admin mode...');
+          this.setAdminMode(true);
+
+          // Reset sequence
+          this.adminSequenceState = 'initial';
+          this.adminSequenceCount = 0;
+        } else {
+          // Wrong button, reset
+          console.log('Admin sequence: Reset (expected B button)');
+          this.adminSequenceState = 'initial';
+          this.adminSequenceCount = 0;
+        }
+        break;
+    }
   }
 
   /**
@@ -226,13 +490,10 @@ interface XRInteractionOptions {
  * 
  * Features:
  * - Grab and drag objects in 3D space
- * - Right controller thumbstick controls:
- *   - ROTATE mode (default): Thumbstick rotates the object
- *     - Horizontal: Rotate around Y axis
- *     - Vertical: Rotate around X axis
- *   - DEPTH mode: Vertical thumbstick pushes/pulls the object closer/farther
- * - A button toggles between ROTATE and DEPTH modes
- * - Mode resets to ROTATE on each new grab
+ * - While holding an object with right controller:
+ *   - Thumbstick left/right: Rotate around Y axis (up axis)
+ *   - A button: Scale up by 10%
+ *   - B button: Scale down by 10%
  * - Includes dead zone for thumbstick to prevent drift
  */
 export function enableXRInteractions(
@@ -261,11 +522,56 @@ export function enableXRInteractions(
 
   let isDraggingInXR = false;
   let grabOffset = new THREE.Vector3();
-  let manipulationMode: XRManipulationMode = XRManipulationMode.ROTATE;
-  let initialRotation = new THREE.Quaternion();
-  let initialDistance = 0;
   let grabController: XRInputSource | null = null;
-  let aButtonPressed = false;
+
+  // Event handlers for button presses
+  const handleAButtonPress = (event: XRButtonEvent) => {
+    if (isDraggingInXR) {
+      // Scale up
+      const scaleFactor = object.scale.x + 0.1;
+      object.scale.set(scaleFactor, scaleFactor, scaleFactor);
+      console.log(`Scale: ${object.scale.x.toFixed(2)}x`);
+      syncedScene.sendRealtimeUpdate(object);
+    }
+  };
+
+  const handleBButtonPress = (event: XRButtonEvent) => {
+    if (isDraggingInXR) {
+      // Scale down
+      const scaleFactor = Math.max(0.1, object.scale.x - 0.1);
+      object.scale.set(scaleFactor, scaleFactor, scaleFactor);
+      console.log(`Scale: ${object.scale.x.toFixed(2)}x`);
+      syncedScene.sendRealtimeUpdate(object);
+    }
+  };
+
+  const handleThumbstick = (event: XRThumbstickEvent) => {
+    if (isDraggingInXR) {
+      // Rotate around Y axis with horizontal thumbstick
+      if (Math.abs(event.x) > 0) {
+        const rotationSpeed = 0.03;
+        const yRotation = -event.x * rotationSpeed;
+
+        // Create rotation around Y axis
+        const euler = new THREE.Euler(0, yRotation, 0, "XYZ");
+        const deltaQuaternion = new THREE.Quaternion().setFromEuler(euler);
+        object.quaternion.multiplyQuaternions(object.quaternion, deltaQuaternion);
+        syncedScene.sendRealtimeUpdate(object);
+      }
+    }
+  };
+
+  // Register event handlers
+  xrInputManager.on('buttonpress', XROculusButtons.A, handleAButtonPress);
+  xrInputManager.on('buttonpress', XROculusButtons.B, handleBButtonPress);
+  xrInputManager.onThumbstick(handleThumbstick);
+
+  // Store cleanup function on the object
+  (object as any).__xrCleanup = () => {
+    xrInputManager.off('buttonpress', XROculusButtons.A, handleAButtonPress);
+    xrInputManager.off('buttonpress', XROculusButtons.B, handleBButtonPress);
+    xrInputManager.offThumbstick(handleThumbstick);
+  };
 
   // Handle grab start
   object.addEventListener("pointerdown", (event: any) => {
@@ -289,17 +595,9 @@ export function enableXRInteractions(
       controls.enabled = false;
     }
 
-    // Reset manipulation mode on each grab
-    manipulationMode = XRManipulationMode.ROTATE;
-
-    // Store initial rotation for relative rotations
-    initialRotation.copy(object.quaternion);
-
     // Calculate offset between grab point and object position
     if (event.point) {
       grabOffset.copy(object.position).sub(event.point);
-      // Calculate initial distance for depth manipulation
-      initialDistance = grabOffset.length();
     }
 
     // Store the controller that grabbed the object
@@ -318,71 +616,8 @@ export function enableXRInteractions(
   // Handle drag
   object.addEventListener("pointermove", (event: any) => {
     if (isDraggingInXR && event.point) {
-      // Check for right controller input
-      if (grabController && grabController.handedness === "right") {
-        const gamepad = grabController.gamepad;
-        if (gamepad) {
-          // Check A button (button index 4 on Quest controllers) to toggle mode
-          // Button is pressed if value > 0.5
-          const aButtonCurrentlyPressed = gamepad.buttons[4]?.value > 0.5;
-          if (aButtonCurrentlyPressed && !aButtonPressed) {
-            // Button just pressed, toggle mode
-            manipulationMode =
-              manipulationMode === XRManipulationMode.ROTATE
-                ? XRManipulationMode.DEPTH
-                : XRManipulationMode.ROTATE;
-
-            // Store current rotation when switching to depth mode
-            if (manipulationMode === XRManipulationMode.DEPTH) {
-              initialRotation.copy(object.quaternion);
-            }
-          }
-          aButtonPressed = aButtonCurrentlyPressed;
-
-          // Get thumbstick axes (axes[2] = X, axes[3] = Y on right controller)
-          const thumbstickX = gamepad.axes[2] || 0;
-          const thumbstickY = gamepad.axes[3] || 0;
-
-          // Apply dead zone to avoid drift
-          const deadZone = 0.15;
-          const adjustedX = Math.abs(thumbstickX) > deadZone ? thumbstickX : 0;
-          const adjustedY = Math.abs(thumbstickY) > deadZone ? thumbstickY : 0;
-
-          if (manipulationMode === XRManipulationMode.ROTATE) {
-            // Rotation mode: thumbstick controls rotation
-            if (adjustedX !== 0 || adjustedY !== 0) {
-              // Rotate around Y axis (horizontal thumbstick)
-              const yRotation = -adjustedX * 0.03; // Negative for natural rotation
-              // Rotate around X axis (vertical thumbstick)
-              const xRotation = -adjustedY * 0.03;
-
-              // Apply rotations relative to current orientation
-              const euler = new THREE.Euler(xRotation, yRotation, 0, "YXZ");
-              const deltaQuaternion = new THREE.Quaternion().setFromEuler(euler);
-              object.quaternion.multiplyQuaternions(deltaQuaternion, object.quaternion);
-            }
-          } else {
-            // Depth mode: vertical thumbstick controls push/pull
-            if (adjustedY !== 0) {
-              // Calculate direction from grab point to object
-              const direction = grabOffset.clone().normalize();
-
-              // Adjust distance based on thumbstick
-              const depthSpeed = 0.02;
-              const distanceAdjustment = adjustedY * depthSpeed;
-
-              // Update grabOffset length to maintain the new distance
-              const newDistance = Math.max(0.1, initialDistance + distanceAdjustment);
-              grabOffset.copy(direction).multiplyScalar(newDistance);
-              initialDistance = newDistance;
-            }
-          }
-        }
-      }
-
-      // Apply the offset to maintain relative position
+      // Apply the offset to maintain relative position (always move with hand)
       object.position.copy(event.point).add(grabOffset);
-      console.log("Updated object position:", object.scale);
       syncedScene.sendRealtimeUpdate(object);
     }
   });
@@ -400,8 +635,6 @@ export function enableXRInteractions(
 
       // Reset state
       grabController = null;
-      aButtonPressed = false;
-      manipulationMode = XRManipulationMode.ROTATE;
 
       // Release pointer capture
       if (event.pointerId !== undefined) {

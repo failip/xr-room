@@ -17,9 +17,10 @@ enum XRManipulationMode {
 export class InteractionManager {
   private taskManager?: TaskManager;
   private userId?: string;
-  private taskAdminMode: boolean = false;
+  private adminMode: boolean = false;
   private syncedScene?: SyncedScene;
   private targetVisibilityMap = new Map<THREE.Object3D, boolean>();
+  public orbitControls?: any; // OrbitControls instance - public so interaction handlers can access
 
   constructor() { }
 
@@ -45,37 +46,43 @@ export class InteractionManager {
   }
 
   /**
-   * Get the current task admin mode state
-   * Admin mode ON: Task objects are locked (not draggable), sphere placement enabled, targets visible
-   * Admin mode OFF: Task objects are draggable, sphere placement disabled, targets hidden
+   * Set the orbit controls reference
    */
-  isTaskAdminMode(): boolean {
-    return this.taskAdminMode;
+  setOrbitControls(orbitControls: any): void {
+    this.orbitControls = orbitControls;
   }
 
   /**
-   * Toggle task admin mode
+   * Get the current admin mode state
+   * Admin mode ON: Task objects are draggable (unlocked), sphere placement disabled, targets hidden
+   * Admin mode OFF: Task objects are locked (not draggable), sphere placement enabled, targets visible
    */
-  toggleTaskAdminMode(): void {
-    this.setTaskAdminMode(!this.taskAdminMode);
+  isAdminMode(): boolean {
+    return this.adminMode;
   }
 
   /**
-   * Set task admin mode
+   * Toggle admin mode
    */
-  setTaskAdminMode(enabled: boolean): void {
-    this.taskAdminMode = enabled;
+  toggleAdminMode(): void {
+    this.setAdminMode(!this.adminMode);
+  }
+
+  /**
+   * Set admin mode
+   */
+  setAdminMode(enabled: boolean): void {
+    this.adminMode = enabled;
 
     // Update target visibility
     if (this.taskManager) {
       const taskObject = this.taskManager.getCurrentTaskObject();
       if (taskObject) {
-        // Update visibility of all targets
         this.updateTargetVisibility(taskObject, enabled);
       }
     }
 
-    console.log(`Task admin mode ${enabled ? 'ON' : 'OFF'}: ${enabled ? 'Sphere placement enabled, task locked' : 'Task movable, sphere placement disabled'}`);
+    console.log(`Admin mode ${enabled ? 'ON' : 'OFF'}: ${enabled ? 'Task movable, sphere placement disabled' : 'Task locked, sphere placement enabled'}`);
   }
 
   /**
@@ -98,12 +105,17 @@ export class InteractionManager {
 
   /**
    * Check if an object should be draggable
-   * Task objects are only draggable when admin mode is OFF
+   * Task objects are only draggable when admin mode is ON
    * Other objects are always draggable
    */
   isObjectDraggable(object: THREE.Object3D): boolean {
-    if (this.isTaskObject(object)) {
-      return !this.taskAdminMode;
+    // Check if this object or any of its parents is a task object
+    let current: THREE.Object3D | null = object;
+    while (current) {
+      if (this.isTaskObject(current)) {
+        return this.adminMode;
+      }
+      current = current.parent;
     }
     return true;
   }
@@ -129,8 +141,8 @@ export class InteractionManager {
 
     // If this object is part of a task (either the task object itself or a child)
     if (taskObject) {
-      // If admin mode is ON, try to place a sphere instead of dragging
-      if (this.taskAdminMode && this.taskManager && this.userId) {
+      // If admin mode is OFF, try to place a sphere instead of dragging
+      if (!this.adminMode && this.taskManager && this.userId) {
         const currentTask = this.taskManager.getCurrentTask();
         if (currentTask && event.point) {
           // Try to place sphere at the intersection point
@@ -141,21 +153,26 @@ export class InteractionManager {
 
           if (intersectionPoint) {
             this.taskManager.placeSphere(this.userId, intersectionPoint);
+            console.log("Sphere placed, blocking interaction");
             return false; // Block dragging
           }
         }
       }
 
-      // If admin mode is ON, block dragging of task objects
-      if (this.taskAdminMode) {
+      // If admin mode is OFF, block dragging of task objects
+      if (!this.adminMode) {
+        console.log("Admin mode OFF, blocking task object drag");
         return false;
       }
 
       // If this is a child of a task object (not the task object itself),
       // block its interaction - only the root task object should be draggable
       if (object !== taskObject) {
+        console.log("Child of task object, blocking interaction");
         return false;
       }
+
+      console.log("Admin mode ON, allowing task object drag");
     }
 
     // Allow interaction
@@ -252,14 +269,25 @@ export function enableXRInteractions(
 
   // Handle grab start
   object.addEventListener("pointerdown", (event: any) => {
-    // Prevent event from bubbling to parent objects
-    console.log("Pointer down event:", event);
+    console.log("Pointer down event:", object);
+
     // Check if interaction should proceed via interaction manager
     if (interactionManager && !interactionManager.handleInteractionStart(object, event)) {
-      return; // Interaction blocked (e.g., sphere placement instead)
+      // Stop event propagation to prevent orbit controls from activating
+      event.stopPropagation();
+      return;
     }
 
+    // Stop event propagation to prevent orbit controls from activating
+    event.stopPropagation();
+
     isDraggingInXR = true;
+
+    // Disable orbit controls when dragging
+    const controls = interactionManager?.orbitControls;
+    if (controls) {
+      controls.enabled = false;
+    }
 
     // Reset manipulation mode on each grab
     manipulationMode = XRManipulationMode.ROTATE;
@@ -289,7 +317,6 @@ export function enableXRInteractions(
 
   // Handle drag
   object.addEventListener("pointermove", (event: any) => {
-    console.log("Pointer move event:", event);
     if (isDraggingInXR && event.point) {
       // Check for right controller input
       if (grabController && grabController.handedness === "right") {
@@ -365,6 +392,12 @@ export function enableXRInteractions(
     if (isDraggingInXR) {
       isDraggingInXR = false;
 
+      // Re-enable orbit controls when dragging stops
+      const controls = interactionManager?.orbitControls;
+      if (controls) {
+        controls.enabled = true;
+      }
+
       // Reset state
       grabController = null;
       aButtonPressed = false;
@@ -427,8 +460,15 @@ export function setupTaskInteractions(
     const taskManager = interactionManager.getTaskManager();
     const userId = interactionManager.getUserId();
 
-    if (!taskManager || !userId || !taskManager.getCurrentTask() || !interactionManager.isTaskAdminMode()) {
+    if (!taskManager || !userId || !taskManager.getCurrentTask() || interactionManager.isAdminMode()) {
       return;
+    }
+
+    // Disable orbit controls temporarily during sphere placement
+    const controls = interactionManager.orbitControls;
+    const wasEnabled = controls?.enabled;
+    if (controls) {
+      controls.enabled = false;
     }
 
     // Calculate normalized device coordinates
@@ -447,6 +487,13 @@ export function setupTaskInteractions(
     if (intersectionPoint) {
       taskManager.placeSphere(userId, intersectionPoint);
     }
+
+    // Re-enable orbit controls after a short delay
+    setTimeout(() => {
+      if (controls && wasEnabled) {
+        controls.enabled = true;
+      }
+    }, 50);
   };
 
   canvas.addEventListener('click', handleCanvasClick);

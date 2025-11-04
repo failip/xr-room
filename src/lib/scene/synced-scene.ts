@@ -247,10 +247,9 @@ export class SyncedScene {
     // Add to scene
     this.scene.add(object);
 
-    // Enable XR interactions automatically
     enableXRInteractions(object, this, {
       onHighlight: this.onHighlightCallback,
-      interactionManager: this.interactionManager,
+      interactionManager: this.interactionManager
     });
 
     // Sync to all peers (transactional)
@@ -408,11 +407,9 @@ export class SyncedScene {
         this.objects.set(id, object);
         this.objectData.set(id, data);
         this.scene.add(object);
-
-        // Enable XR interactions for synced objects
         enableXRInteractions(object, this, {
           onHighlight: this.onHighlightCallback,
-          interactionManager: this.interactionManager,
+          interactionManager: this.interactionManager
         });
       } else {
         // Update existing object

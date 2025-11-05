@@ -523,6 +523,9 @@ export function enableXRInteractions(
   let isDraggingInXR = false;
   let grabOffset = new THREE.Vector3();
   let grabController: XRInputSource | null = null;
+  let initialGrabPoint = new THREE.Vector3();
+  let initialObjectPosition = new THREE.Vector3();
+  let currentControllerPosition = new THREE.Vector3();
 
   // Event handlers for button presses
   const handleAButtonPress = (event: XRButtonEvent) => {
@@ -556,6 +559,22 @@ export function enableXRInteractions(
         const euler = new THREE.Euler(0, yRotation, 0, "XYZ");
         const deltaQuaternion = new THREE.Quaternion().setFromEuler(euler);
         object.quaternion.multiplyQuaternions(object.quaternion, deltaQuaternion);
+        syncedScene.sendRealtimeUpdate(object);
+      }
+
+      // Move object closer/further with vertical thumbstick
+      if (Math.abs(event.y) > 0) {
+        const moveSpeed = 0.02;
+        // Get direction from current controller position to object
+        const direction = new THREE.Vector3()
+          .copy(object.position)
+          .sub(currentControllerPosition)
+          .normalize();
+
+        // Move along that direction (positive y = push away, negative y = pull closer)
+        const movement = direction.multiplyScalar(-event.y * moveSpeed);
+        object.position.add(movement);
+
         syncedScene.sendRealtimeUpdate(object);
       }
     }
@@ -595,8 +614,10 @@ export function enableXRInteractions(
       controls.enabled = false;
     }
 
-    // Calculate offset between grab point and object position
+    // Store initial grab point and object position
     if (event.point) {
+      initialGrabPoint.copy(event.point);
+      initialObjectPosition.copy(object.position);
       grabOffset.copy(object.position).sub(event.point);
     }
 
@@ -616,8 +637,14 @@ export function enableXRInteractions(
   // Handle drag
   object.addEventListener("pointermove", (event: any) => {
     if (isDraggingInXR && event.point) {
-      // Apply the offset to maintain relative position (always move with hand)
-      object.position.copy(event.point).add(grabOffset);
+      // Update current controller position
+      currentControllerPosition.copy(event.point);
+
+      // Calculate how much the controller has moved from the initial grab point
+      const controllerDelta = new THREE.Vector3().copy(event.point).sub(initialGrabPoint);
+
+      // Apply the delta to the initial object position to get the new position
+      object.position.copy(initialObjectPosition).add(controllerDelta);
       syncedScene.sendRealtimeUpdate(object);
     }
   });
